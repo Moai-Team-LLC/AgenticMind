@@ -20,12 +20,18 @@ export const databaseSettings = createEnv({
       .enum(["true", "false"])
       .default("false")
       .transform((v) => v === "true"),
+    // "1" makes the server and the worker run the boot role guard
+    // (database/role-guard.ts) and refuse to start unless row-level security
+    // provably holds for the runtime login. The container images set it; a
+    // single-tenant install that logs in as the owner sets it to "0".
+    AGENTICMIND_REQUIRE_RLS: z.enum(["0", "1"]).optional(),
   },
   runtimeEnv: {
     DATABASE_URL: process.env.DATABASE_URL,
     DATABASE_POOL_MAX: process.env.DATABASE_POOL_MAX,
     DATABASE_APP_ROLE: process.env.DATABASE_APP_ROLE,
     DATABASE_SSL: process.env.DATABASE_SSL,
+    AGENTICMIND_REQUIRE_RLS: process.env.AGENTICMIND_REQUIRE_RLS,
   },
   isServer: typeof window === "undefined",
   skipValidation: process.env.SKIP_VALIDATION?.toLowerCase() === "true",
