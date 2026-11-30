@@ -540,10 +540,11 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
       const second = await ingest(tokens.A, key, `seq-2-${TAG}`)
       const a = first.json as { materialId: string; existed: boolean }
       const b = second.json as { materialId: string; existed: boolean }
+      // The material count first: it is the outcome that matters.
+      expect(await keyed(TENANT_A, key), "materials stored under the key").toBe(1)
       expect(a.existed, first.text).toBe(false)
       expect(b.existed, second.text).toBe(true)
       expect(b.materialId).toBe(a.materialId)
-      expect(await keyed(TENANT_A, key)).toBe(1)
     }, 60_000)
 
     it("two parallel calls with one key: one material, exactly one existed=true", async () => {
@@ -553,12 +554,12 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
         ingest(tokens.A, key, `par-2-${TAG}`),
       ])
       const bodies = results.map((r) => r.json as { materialId: string; existed: boolean })
+      expect(await keyed(TENANT_A, key), "materials stored under the key").toBe(1)
       expect(bodies.map((b) => b.existed).toSorted((x, y) => Number(x) - Number(y))).toEqual([
         false,
         true,
       ])
       expect(bodies[0]?.materialId).toBe(bodies[1]?.materialId)
-      expect(await keyed(TENANT_A, key)).toBe(1)
     }, 60_000)
 
     it("different keys give two materials; the same key in another tenant is separate", async () => {
