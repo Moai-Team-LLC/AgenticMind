@@ -184,6 +184,60 @@ export const setMaterialMetadata = (props: {
     mapDatabaseError,
   )
 
+/**
+ * Merges keys into the JSONB metadata sidecar without dropping the existing
+ * ones (setMaterialMetadata replaces it wholesale), touching updated_at.
+ */
+export const mergeMaterialMetadata = (props: {
+  tx: Transaction
+  id: string
+  patch: Record<string, unknown>
+}) =>
+  ResultAsync.fromPromise(
+    (async () => {
+      const patch = JSON.stringify(props.patch)
+      const [updated] = await props.tx
+        .update(materials)
+        .set({
+          metadata: sql`coalesce(${materials.metadata}, '{}'::jsonb) || ${patch}::jsonb`,
+          updatedAt: sql`now()`,
+        })
+        .where(eq(materials.id, props.id))
+        .returning()
+      return updated ?? null
+    })(),
+    mapDatabaseError,
+  )
+
+/**
+ * Materials whose metadata carries this idempotency key, oldest first. Runs in
+ * the caller's transaction, so row-level security limits it to one tenant.
+ * There is no index on the key: a sequential scan of one tenant's materials.
+ */
+export const findMaterialsByIdempotencyKey = (props: { tx: Transaction; key: string }) =>
+  ResultAsync.fromPromise(
+    props.tx
+      .select()
+      .from(materials)
+      .where(sql`${materials.metadata}->>'idempotencyKey' = ${props.key}`)
+      .orderBy(materials.createdAt, materials.id),
+    mapDatabaseError,
+  )
+
+/** Chunk and fact-card counts for one material. */
+export const getMaterialStats = (props: { tx: Transaction; id: string }) =>
+  ResultAsync.fromPromise(
+    (async (): Promise<{ chunkCount: number; cardCount: number }> => {
+      const res = await props.tx.execute(
+        sql`select (select count(*)::int from chunks where material_id = ${props.id}::uuid) as chunk_count,
+                   (select count(*)::int from knowledge_cards where material_id = ${props.id}::uuid) as card_count`,
+      )
+      const row = res.rows[0] as { chunk_count?: number; card_count?: number } | undefined
+      return { chunkCount: row?.chunk_count ?? 0, cardCount: row?.card_count ?? 0 }
+    })(),
+    mapDatabaseError,
+  )
+
 /** Deletes a material (chunks/cards cascade). Returns the deleted row or null. */
 export const deleteMaterial = (props: { tx: Transaction; id: string }) =>
   ResultAsync.fromPromise(
