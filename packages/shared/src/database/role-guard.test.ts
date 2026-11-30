@@ -269,6 +269,8 @@ describe.skipIf(TEST_DB_URL === "")("db role guard (live database)", () => {
     show("m10-graphrag", r)
     expect(r.ok).toBe(false)
     expect(r.reason).toContain("KNOWLEDGE_GRAPHRAG_ENABLED=true")
+    // The summary carries the final verdict, not the coverage one.
+    expect(r.lines[0]?.split(" ").at(-1)).toBe("FAIL")
   })
 
   it("mutant 11: unset app role is refused", async () => {

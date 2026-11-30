@@ -328,7 +328,10 @@ const runChecks = async (client: Client, input: RoleGuardInput): Promise<RoleGua
   }
 
   const coverage = await checkCoverage(client, appRole)
-  const verdict = coverage.problems.length === 0 ? "OK" : "FAIL"
+  // The summary verdict is the final one: GraphRAG on, or nothing checked,
+  // also refuses, so it must not print OK.
+  const passes = coverage.problems.length === 0 && coverage.checked > 0 && !input.graphragEnabled
+  const verdict = passes ? "OK" : "FAIL"
   const summary =
     `db-role-guard: login=${me.login} super=false bypassrls=false app_role=${appRole} owns_tables=0 ` +
     `default_tenant=empty outside_tenant=refused rls_probe=0 tables_checked=${coverage.checked} ` +
