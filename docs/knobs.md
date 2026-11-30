@@ -15,6 +15,7 @@ All knobs are environment variables read once at boot.
 | `KNOWLEDGE_CONTESTED_SOURCES` | off | Runs a judge that surfaces facts where the retrieved sources **disagree** (one extra LLM call). Adds `contested` (each side tagged with source + date) instead of silently picking a winner. |
 | `KNOWLEDGE_ANSWER_POLICY` | unset | A JSON policy that **enforces** the signals: `minGroundedness`, `minSemanticGroundedness`, `blockOnConflict`, `blockOnNeedsReview`, `reviewOnConflict`, `reviewOnNeedsReview`. `blockOnNeedsReview` is the single hard switch over **all** deterministic hallucination flags (fabricated figure/quote, mis-attributed citation, cited-but-unentailed claim, stale-only sources) — it turns detection into refusal. A blocked answer is replaced by a refusal; the decision (`policy: { action, reasons }`) is attached to the trace. |
 | `KNOWLEDGE_PII_REDACTION` | **on** | Scrubs PII (email/phone/card/SSN/IPv4) from the answer **and** citation snippets before they leave the engine (and before caching). On by default — leaking PII is a defect. Set to `false` only when raw contact info is intended (e.g. an internal directory). |
+| `KNOWLEDGE_MEMORY_PII_REDACTION` | `redact` | Scrubs PII from the stored object of `mem_write` beliefs. `off` keeps it verbatim (a private, single-owner tenant). Independent of `KNOWLEDGE_PII_REDACTION`. |
 
 Every `kl_ask_global` answer carries a single **`status`** an agent can gate on,
 derived from the signals above (free, always present):
@@ -87,6 +88,9 @@ sources is flagged (`staleSourcesOnly`, status → `needs_review`).
 | Env var | Default | What it does |
 | --- | --- | --- |
 | `DATABASE_APP_ROLE` | unset | Downgrades each request transaction to a least-privilege Postgres role via `SET LOCAL ROLE`, so row-level security is enforced even on an owner/superuser connection. Set this whenever you rely on tenant isolation. |
+| `AGENTICMIND_REQUIRE_RLS` | `1` in the images | `1` runs the boot role guard: the server and the worker refuse to start (exit 78) unless the runtime login is not a superuser or BYPASSRLS, belongs to `DATABASE_APP_ROLE`, owns no table, has an empty default tenant, and every tenant table is under RLS. `0` for a single-tenant install that logs in as the owner. An empty value is refused. |
+| `MCP_API_KEY_TENANT` | unset | The tenant a static `MCP_API_KEY` request runs in. Without it every static-key tool call is refused (`unauthorized: token has no tenant`). Single-tenant installs set `00000000-0000-0000-0000-000000000000`. |
+| `WORKER_TENANTS` | default tenant | Comma-separated tenant UUIDs the worker may sweep, intersected with the tenants that hold active tokens. Empty or malformed refuses to start. Assurance drift runs for the default tenant only. |
 
 Tenant scoping itself is automatic: a token carries a tenant, every request runs in
 its tenant context, and RLS policies enforce isolation on read and write. See the

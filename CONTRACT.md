@@ -5,7 +5,7 @@ the set of MCP **tool names**, their **input schemas**, and the **scopes** they
 require. It is surfaced to clients as `serverInfo.version` and guarded in CI by a
 snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 
-**Current version: `1.4.0`** (see `MCP_CONTRACT_VERSION` in
+**Current version: `1.10.0`** (see `MCP_CONTRACT_VERSION` in
 `packages/shared/src/lib/knowledge/mcp-tools.ts`).
 
 ## Tools
@@ -16,7 +16,9 @@ snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 | `kl_ask_global` | `knowledge:read` | `question` | `intent`, `facts` |
 | `kl_get_material` | `knowledge:read` | `id` | — |
 | `kl_graph_neighbors` | `knowledge:read` | `materialId` | `limit` |
-| `kl_ingest` | `knowledge:write` | `title`, `text` | `language` |
+| `kl_ingest` | `knowledge:write` | `title`, `text` | `language`, `lifecycle`, `trustTier`, `idempotencyKey`, `cards` |
+| `kl_material_by_key` | `knowledge:read` | `key` | — |
+| `kl_compile_skill` | `knowledge:write` | `target` | `name`, `query`, `limit`, `version` |
 | `kl_forget` | `knowledge:admin` | `id` | — |
 | `kl_signal` | `knowledge:signal` | `askId`, `signal` | `strength`, `note` |
 | `mem_recall` | `memory:read` | — | `subject`, `query`, `asOf`, `includeShared`, `limit` |
@@ -28,6 +30,24 @@ snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 code (fail-closed); `kl_forget` requires the elevated `knowledge:admin` (strictly
 above `knowledge:write`) and `mem_forget` the elevated `memory:admin` (above
 `memory:write`); read tools require `knowledge:read` at the endpoint.
+
+Every tool runs inside the caller's tenant: the tenant comes from the verified
+token (`mcp_tokens.tenant_id`), or for the static `MCP_API_KEY` from
+`MCP_API_KEY_TENANT`. A credential without a tenant is refused with
+`unauthorized: token has no tenant`; there is no fallback to the default tenant.
+
+`kl_ingest` with `idempotencyKey` (1–200 characters of `A-Za-z0-9:._#-`) is
+idempotent per tenant: a repeated key returns the material stored under it with
+`existed: true` instead of ingesting again, also when the calls race. `cards`
+can only switch fact-card extraction off for that call; the server flag decides
+whether cards are on at all. The result carries `existed` and `cardCount`.
+`kl_material_by_key` returns `materialId` (null when absent), `status`,
+`lifecycle`, `chunkCount`, `cardCount` and `createdAt` for a key.
+
+### Changes
+
+- **1.10.0** — `kl_ingest` gains optional `idempotencyKey` and `cards`; new
+  read tool `kl_material_by_key`. Additive.
 
 ## Versioning policy (SemVer)
 
