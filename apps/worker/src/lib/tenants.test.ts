@@ -191,6 +191,47 @@ describe.skipIf(DB_URL === "")("worker sweeps per tenant (live database)", () =>
     expect(log.every((e) => e.ok && e.tenant === A)).toBe(true)
   })
 
+  it("a step that throws a failed query logs its class and SQLSTATE, not the params", async () => {
+    // Postgres quotes the rejected value and drizzle lists the params: both would
+    // Put this tenant text into the worker log, which row-level security does not cover.
+    const secret = `SECRET ${MARKER}`
+    const errors: string[] = []
+    const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(" "))
+    })
+    const lines: string[] = []
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "))
+    })
+    let log: Awaited<ReturnType<typeof handler.runKnowledgeFeedbackSweep>>
+    try {
+      log = await handler.runKnowledgeFeedbackSweep(
+        rtDb,
+        [A],
+        [
+          {
+            kind: "builder",
+            run: async (tx: Transaction) => {
+              await tx.execute(sql`select ${secret}::uuid as id`)
+              return { ok: true as const, scanned: 1, detail: "unreachable" }
+            },
+          },
+        ],
+      )
+    } finally {
+      errSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+    expect(errors.join("\n")).not.toContain("SECRET")
+    expect(lines.join("\n")).not.toContain("SECRET")
+    expect(errors).toEqual([
+      `sweep tenant=${A} kind=builder failed: DrizzleQueryError sqlstate=22P02`,
+    ])
+    expect(log).toEqual([
+      { tenant: A, kind: "builder", ok: false, message: "DrizzleQueryError sqlstate=22P02" },
+    ])
+  })
+
   it("assurance drift runs for the default tenant only, never for B", async () => {
     const seen: { arg: string; guc: string | null }[] = []
     const sweep = async (tx: Transaction, tenant: string): Promise<void> => {

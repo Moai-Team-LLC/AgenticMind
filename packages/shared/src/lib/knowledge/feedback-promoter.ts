@@ -39,12 +39,18 @@ import {
   embedKnowledgeText,
   KNOWLEDGE_EMBEDDING_MODEL,
 } from "@agenticmind/shared/lib/knowledge/llm"
+import { sqlstateOf } from "@agenticmind/shared/lib/observability/safe-error"
 import { and, desc, eq, isNull, sql } from "drizzle-orm"
 import { ResultAsync } from "neverthrow"
 
-export type PromoterError = { readonly type: "promoter_error"; readonly message: string }
-const promoterError = (message: string): PromoterError => {
-  return { type: "promoter_error", message }
+/** `message` is driver text and may carry tenant content; log `type` and `sqlstate`. */
+export type PromoterError = {
+  readonly type: "promoter_error"
+  readonly message: string
+  readonly sqlstate?: string | undefined
+}
+const promoterError = (message: string, sqlstate?: string): PromoterError => {
+  return { type: "promoter_error", message, sqlstate }
 }
 
 const SENTINEL_MATERIAL_TITLE = "[resolutions]"
@@ -223,6 +229,6 @@ export const sweepPromoteClusters = (props: {
 
       return { promoted, judged, skipped }
     })(),
-    (e) => promoterError(e instanceof Error ? e.message : String(e)),
+    (e) => promoterError(e instanceof Error ? e.message : String(e), sqlstateOf(e)),
   )
 }

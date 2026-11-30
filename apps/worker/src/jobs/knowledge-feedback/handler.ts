@@ -5,6 +5,7 @@ import { sweepConsolidateBeliefs } from "@agenticmind/shared/lib/knowledge/belie
 import { sweepDemoteCards } from "@agenticmind/shared/lib/knowledge/demoter"
 import { sweepFeedbackClusters } from "@agenticmind/shared/lib/knowledge/feedback-builder"
 import { sweepPromoteClusters } from "@agenticmind/shared/lib/knowledge/feedback-promoter"
+import { safeErrorSummary } from "@agenticmind/shared/lib/observability/safe-error"
 import { SpanKind, withSpan } from "@agenticmind/shared/lib/observability/trace"
 import { knowledgeFeatureSettings } from "@agenticmind/shared/settings/knowledge-feature-settings"
 
@@ -30,6 +31,16 @@ const failed = (message: string): SweepOutcome => {
   return { ok: false, message }
 }
 
+/**
+ * A step's own error, as the sweep libraries return it. Only `type` and `sqlstate` reach
+ * the log: `message` is the driver's text, which carries the query parameters and the
+ * value Postgres rejected, that is tenant content in a log RLS does not protect.
+ */
+type StepError = { readonly type: string; readonly sqlstate?: string | undefined }
+
+const failedWith = (error: StepError): SweepOutcome =>
+  failed(error.sqlstate === undefined ? error.type : `${error.type} sqlstate=${error.sqlstate}`)
+
 const done = (scanned: number, detail: string): SweepOutcome => {
   return { ok: true, scanned, detail }
 }
@@ -41,7 +52,7 @@ const builderStep: SweepStep = {
     const result = await sweepFeedbackClusters({ tx, since })
     return result.match(
       (r) => done(r.scanned, `joined=${r.joined} new=${r.newClusters}`),
-      (e) => failed(e.message),
+      (e) => failedWith(e),
     )
   },
 }
@@ -56,7 +67,7 @@ const promoterStep: SweepStep = {
           r.judged + r.skipped,
           `promoted=${r.promoted} judged=${r.judged} skipped=${r.skipped}`,
         ),
-      (e) => failed(e.message),
+      (e) => failedWith(e),
     )
   },
 }
@@ -67,7 +78,7 @@ const demoterStep: SweepStep = {
     const result = await sweepDemoteCards({ tx })
     return result.match(
       (r) => done(r.scanned, `demoted=${r.demoted} skipped=${r.skipped}`),
-      (e) => failed(e.message),
+      (e) => failedWith(e),
     )
   },
 }
@@ -123,7 +134,8 @@ export const runKnowledgeFeedbackSweep = async (
         try {
           outcome = await withTenant(db, tenant, async (tx) => step.run(tx))
         } catch (error: unknown) {
-          outcome = { ok: false, message: error instanceof Error ? error.message : String(error) }
+          // The class and SQLSTATE only: a thrown DrizzleQueryError's message lists the params.
+          outcome = { ok: false, message: safeErrorSummary(error) }
         }
         log.push({ tenant, kind: step.kind, ...outcome })
         if (outcome.ok) {
