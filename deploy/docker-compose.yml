@@ -25,6 +25,11 @@ configs:
 x-am-env: &am-env
   DATABASE_URL: postgresql://postgres:${AGENTICMIND_DB_PASSWORD}@agenticmind-db:5432/postgres
   DATABASE_SSL: "false"
+  # This single-tenant stack logs in as the database owner, so it opts out of
+  # the image's boot guard (AGENTICMIND_REQUIRE_RLS=1 refuses a superuser).
+  # A multi-tenant deployment logs in as a NOSUPERUSER NOBYPASSRLS runtime
+  # role with DATABASE_APP_ROLE set and keeps the guard on.
+  AGENTICMIND_REQUIRE_RLS: "0"
   # Reuse your existing OpenAI key for synthesis — no OpenRouter needed.
   CHAT_BASE_URL: https://api.openai.com/v1
   CHAT_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in deploy/.env}
@@ -74,6 +79,8 @@ services:
     environment:
       <<: *am-env
       MCP_API_KEY: ${MCP_API_KEY:?run ./gen-secrets.sh first}
+      # The static key has no implicit tenant; this stack is single-tenant.
+      MCP_API_KEY_TENANT: 00000000-0000-0000-0000-000000000000
     ports:
       - "${AGENTICMIND_PORT:-3000}:3000"
     depends_on:
