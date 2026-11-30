@@ -8,9 +8,8 @@
 import type { AssuranceNotifier } from "@agenticmind/assurance"
 
 import { consoleNotifier, makeTelegramNotifier } from "@agenticmind/assurance"
-import { sql } from "drizzle-orm"
 
-import { runAssuranceDriftSweep } from "@/jobs/assurance-drift/handler"
+import { runAssuranceDriftForAllowed, runAssuranceDriftSweep } from "@/jobs/assurance-drift/handler"
 import { db } from "@/lib/database"
 
 /** Fixed key identifying the assurance-drift advisory lock (distinct from the feedback sweep). */
@@ -47,25 +46,25 @@ const msUntilNextRun = (now: Date): number => {
  * it lives on one pinned pool connection: `pg_try_advisory_xact_lock` is transaction-scoped and
  * auto-releases on commit/rollback. Acquiring a session lock on a pool and unlocking it on a
  * different pooled connection would orphan it and silently wedge the sweep forever — so we don't.
+ * The same transaction carries the default tenant's context (the only tenant drift runs in).
  */
-const runGuarded = async (): Promise<void> => {
-  await db.transaction(async (tx) => {
-    const res = await tx.execute(
-      sql`SELECT pg_try_advisory_xact_lock(${ADVISORY_LOCK_KEY}) AS locked`,
+const runGuarded = async (allow: readonly string[]): Promise<void> => {
+  const outcome = await runAssuranceDriftForAllowed(db, allow, ADVISORY_LOCK_KEY, async (tx) =>
+    runAssuranceDriftSweep(tx, notifier),
+  )
+  if (outcome.tenants.length === 0) {
+    console.log(
+      `[WORKER] ${new Date().toISOString()}: assurance-drift skipped (default tenant not allowed)`,
     )
-    const locked = (res.rows[0] as { locked?: boolean } | undefined)?.locked === true
-    if (!locked) {
-      console.log(
-        `[WORKER] ${new Date().toISOString()}: assurance-drift lock held elsewhere — skipping`,
-      )
-      return
-    }
-    await runAssuranceDriftSweep(tx, notifier)
-  })
+  } else if (!outcome.ran) {
+    console.log(
+      `[WORKER] ${new Date().toISOString()}: assurance-drift lock held elsewhere — skipping`,
+    )
+  }
 }
 
 /** Starts the daily scheduler. Returns a stop handle for graceful shutdown. */
-export const startAssuranceDriftScheduler = (): { stop: () => void } => {
+export const startAssuranceDriftScheduler = (allow: readonly string[]): { stop: () => void } => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const schedule = (): void => {
     const delay = msUntilNextRun(new Date())
@@ -75,7 +74,7 @@ export const startAssuranceDriftScheduler = (): { stop: () => void } => {
     timer = setTimeout(() => {
       void (async () => {
         try {
-          await runGuarded()
+          await runGuarded(allow)
         } catch (error: unknown) {
           console.error("[WORKER] assurance-drift sweep error:", error)
         } finally {

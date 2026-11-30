@@ -25,7 +25,19 @@ import {
   latestAssuranceRun,
   recordAssuranceRun,
 } from "@agenticmind/shared/database/query/assurance/runs"
+import { DEFAULT_TENANT_ID } from "@agenticmind/shared/database/schema/knowledge/_tenant"
 import { SpanKind, withSpan } from "@agenticmind/shared/lib/observability/trace"
+
+import type { Database } from "@/lib/tenants"
+
+import { assuranceTenants, runTenantUnderXactLock } from "@/lib/tenants"
+
+/**
+ * The only tenant the drift sweep runs in. assurance_runs has no tenant_id and
+ * no RLS yet, and the collector reads tenant tables, so the sweep is pinned to
+ * the default tenant in code rather than by a setting.
+ */
+export const ASSURANCE_TENANT_ID = DEFAULT_TENANT_ID
 
 /** The engine under continuous assurance — a stable id so a run diffs against its own history. */
 const TARGET = "agenticmind-engine"
@@ -104,3 +116,28 @@ export const runAssuranceDriftSweep = async (
       console.error("[ASSURANCE_DRIFT] notifier failed:", error)
     }
   })
+
+/**
+ * Runs the drift sweep under the advisory lock, inside the default tenant's
+ * context, and only if the worker's allow-list includes the default tenant.
+ * Any other tenant on the list is never passed to the sweep.
+ */
+export const runAssuranceDriftForAllowed = async (
+  db: Database,
+  allow: readonly string[],
+  lockKey: number,
+  sweep: (tx: Transaction, tenantId: string) => Promise<void>,
+): Promise<{ tenants: string[]; ran: boolean }> => {
+  const tenants = assuranceTenants(allow)
+  let ran = false
+  for (const tenant of tenants) {
+    if (tenant !== ASSURANCE_TENANT_ID) {
+      throw new Error(`assurance drift refused for tenant ${tenant}`)
+    }
+    const outcome = await runTenantUnderXactLock(db, tenant, lockKey, async (tx) =>
+      sweep(tx, tenant),
+    )
+    ran ||= outcome.ran
+  }
+  return { tenants, ran }
+}
