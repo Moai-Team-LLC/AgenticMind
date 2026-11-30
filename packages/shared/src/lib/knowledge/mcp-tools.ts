@@ -24,7 +24,11 @@ import {
 } from "@agenticmind/shared/database/query/knowledge/beliefs"
 import { searchChunks } from "@agenticmind/shared/database/query/knowledge/chunks"
 import { recordGuardEvent } from "@agenticmind/shared/database/query/knowledge/guard-events"
-import { getMaterial } from "@agenticmind/shared/database/query/knowledge/materials"
+import {
+  findMaterialsByIdempotencyKey,
+  getMaterial,
+  getMaterialStats,
+} from "@agenticmind/shared/database/query/knowledge/materials"
 import { checkRateLimit } from "@agenticmind/shared/database/query/knowledge/rate-limits"
 import {
   insertSkillVersion,
@@ -41,7 +45,7 @@ import {
   isValidSignal,
 } from "@agenticmind/shared/lib/knowledge/feedback"
 import { guardInput, redactPii } from "@agenticmind/shared/lib/knowledge/guard"
-import { ingestText } from "@agenticmind/shared/lib/knowledge/ingest"
+import { IDEMPOTENCY_KEY_PATTERN, ingestText } from "@agenticmind/shared/lib/knowledge/ingest"
 import { removeMaterial } from "@agenticmind/shared/lib/knowledge/ingestion"
 import { resolveJudgeModel } from "@agenticmind/shared/lib/knowledge/judge-model"
 import { embedKnowledgeText } from "@agenticmind/shared/lib/knowledge/llm"
@@ -87,6 +91,9 @@ export type McpToolDeps = {
   acceptanceEvaluator?: boolean
   /** Redact PII from kl_ask_global answers + citation snippets. Default on. */
   piiRedaction?: boolean
+  /** Redact PII from the object mem_write stores (KNOWLEDGE_MEMORY_PII_REDACTION).
+   * Default on; only `false` stores the object as given. */
+  memoryPiiRedaction?: boolean
 }
 
 const snippet = (s: string, max = 240): string => {
@@ -414,7 +421,10 @@ export const memWrite = async (
   }
 
   await enforceGuards(deps, "mem_write", `${args.subject} ${args.predicate} ${args.object}`)
-  const redactRes = redactPii(args.object)
+  const redactRes =
+    deps.memoryPiiRedaction === false
+      ? { redacted: args.object, found: [] as string[] }
+      : redactPii(args.object)
   const object = redactRes.redacted
   if (redactRes.found.length > 0) {
     await recordGuardEvent({
@@ -552,11 +562,16 @@ export const klIngestInput = z.object({
   lifecycle: z.enum(LIFECYCLES).optional(),
   /** Source trust tier (higher wins on conflict; default 0). */
   trustTier: z.number().int().min(0).max(100).optional(),
+  /** Per-tenant idempotency key: a repeat returns the first material with existed=true. */
+  idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_PATTERN).optional(),
+  /** false skips fact-card extraction for this call; it cannot turn cards on. */
+  cards: z.boolean().optional(),
 })
 
 /**
  * Kl_ingest -- push text into the knowledge base (chunk + embed + cards +
  * graph). Requires knowledge:write. Later kl_ask_global / kl_search can cite it.
+ * Returns cardCount and existed; with idempotencyKey a repeat is a no-op.
  */
 export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestInput>) => {
   if (!hasScope(deps.scopes, "knowledge:write")) {
@@ -572,17 +587,66 @@ export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestI
     graph: deps.graph,
     title: args.title,
     text: args.text,
-    cardsEnabled: deps.cardsEnabled,
+    // The server flag decides; the caller can only switch cards off.
+    cardsEnabled: deps.cardsEnabled === true && args.cards !== false,
     acceptanceEvaluator: deps.acceptanceEvaluator,
     graphragEnabled: deps.graph !== undefined,
     language: args.language,
     lifecycle: args.lifecycle,
     trustTier: args.trustTier,
+    idempotencyKey: args.idempotencyKey,
   })
   if (res.isErr()) {
     throw new Error(`kl_ingest: ${res.error.message}`)
   }
   return res.value
+}
+
+export const klMaterialByKeyInput = z.object({
+  key: z.string().regex(IDEMPOTENCY_KEY_PATTERN),
+})
+
+/**
+ * Kl_material_by_key -- look up the material a kl_ingest call stored under an
+ * idempotency key, within the caller's tenant (row-level security). Requires
+ * knowledge:read. A missing key is not an error: materialId is null.
+ */
+export const klMaterialByKey = async (
+  deps: McpToolDeps,
+  args: z.infer<typeof klMaterialByKeyInput>,
+) => {
+  if (!hasScope(deps.scopes, "knowledge:read")) {
+    throw new Error("kl_material_by_key: missing required scope 'knowledge:read'")
+  }
+  const found = await findMaterialsByIdempotencyKey({ tx: deps.tx, key: args.key })
+  if (found.isErr()) {
+    throw new Error(`kl_material_by_key: ${found.error.message}`)
+  }
+  const material = found.value[0]
+  if (material === undefined) {
+    return {
+      materialId: null,
+      status: null,
+      lifecycle: null,
+      chunkCount: 0,
+      cardCount: 0,
+      createdAt: null,
+      matches: 0,
+    }
+  }
+  const stats = await getMaterialStats({ tx: deps.tx, id: material.id })
+  if (stats.isErr()) {
+    throw new Error(`kl_material_by_key: ${stats.error.message}`)
+  }
+  return {
+    materialId: material.id,
+    status: material.status,
+    lifecycle: material.lifecycle,
+    chunkCount: stats.value.chunkCount,
+    cardCount: stats.value.cardCount,
+    createdAt: material.createdAt,
+    matches: found.value.length,
+  }
 }
 
 export const klCompileSkillInput = z.object({
@@ -726,7 +790,7 @@ export const klForget = async (deps: McpToolDeps, args: z.infer<typeof klForgetI
  * a newly-required field). The contract snapshot test (mcp-contract.test.ts)
  * guards against silent drift. See CONTRACT.md for the policy.
  */
-export const MCP_CONTRACT_VERSION = "1.9.0"
+export const MCP_CONTRACT_VERSION = "1.10.0"
 
 /** Tool metadata (name + description + input schema) for MCP registration. */
 export const KNOWLEDGE_MCP_TOOLS = [
@@ -780,8 +844,14 @@ export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_ingest",
     description:
-      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it.",
+      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed.",
     inputSchema: klIngestInput,
+  },
+  {
+    name: "kl_material_by_key",
+    description:
+      "Look up the material a kl_ingest call stored under an idempotency key (your tenant only). Returns materialId (null when absent), status, lifecycle, chunkCount, cardCount and createdAt. Requires knowledge:read.",
+    inputSchema: klMaterialByKeyInput,
   },
   {
     name: "kl_compile_skill",

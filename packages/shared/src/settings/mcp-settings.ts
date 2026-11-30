@@ -16,15 +16,23 @@ import * as z from "zod"
  *
  * Both are optional; with neither set the MCP endpoint is unreachable
  * (fail-closed).
+ *
+ * - `MCP_API_KEY_TENANT` is the tenant a static-key request runs in. There is
+ *   no implicit default: a static key without it is refused at the tool layer
+ *   ("token has no tenant"). Single-tenant installs set the default tenant
+ *   00000000-0000-0000-0000-000000000000 explicitly.
  */
 export const mcpSettings = createEnv({
   server: {
     AUTH_SECRET: z.string().optional(),
     MCP_API_KEY: z.string().min(24).optional(),
+    // An empty value means unset (static-key calls refused), not a start failure.
+    MCP_API_KEY_TENANT: z.preprocess((v) => (v === "" ? undefined : v), z.uuid().optional()),
   },
   runtimeEnv: {
     AUTH_SECRET: process.env.AUTH_SECRET,
     MCP_API_KEY: process.env.MCP_API_KEY,
+    MCP_API_KEY_TENANT: process.env.MCP_API_KEY_TENANT,
   },
   isServer: typeof window === "undefined",
   skipValidation: process.env.SKIP_VALIDATION?.toLowerCase() === "true",

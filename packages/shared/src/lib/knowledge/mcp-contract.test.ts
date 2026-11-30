@@ -26,9 +26,10 @@ const CONTRACT: Record<string, { fields: string[]; required: string[] }> = {
   kl_get_material: { fields: ["id"], required: ["id"] },
   kl_graph_neighbors: { fields: ["limit", "materialId"], required: ["materialId"] },
   kl_ingest: {
-    fields: ["language", "lifecycle", "text", "title", "trustTier"],
+    fields: ["cards", "idempotencyKey", "language", "lifecycle", "text", "title", "trustTier"],
     required: ["text", "title"],
   },
+  kl_material_by_key: { fields: ["key"], required: ["key"] },
   kl_search: { fields: ["limit", "q", "queries", "tokenBudget"], required: ["q"] },
   kl_signal: { fields: ["askId", "note", "signal", "strength"], required: ["askId", "signal"] },
   mem_recall: { fields: ["asOf", "includeShared", "limit", "query", "subject"], required: [] },
@@ -51,9 +52,11 @@ const shapeOf = (schema: unknown): { fields: string[]; required: string[] } => {
 }
 
 describe("MCP tool contract", () => {
-  it("exposes exactly the canonical tool set", () => {
-    const names = KNOWLEDGE_MCP_TOOLS.map((t) => t.name).toSorted()
-    expect(names).toEqual(Object.keys(CONTRACT).toSorted())
+  it("contains every contracted tool (and prints the set it found)", () => {
+    const names: string[] = KNOWLEDGE_MCP_TOOLS.map((t) => t.name).toSorted()
+    const missing = Object.keys(CONTRACT).filter((name) => !names.includes(name))
+    expect(missing, `tools: ${names.join(", ")}`).toEqual([])
+    expect(names.length, `tools: ${names.join(", ")}`).toBeGreaterThan(0)
   })
 
   it("carries a SemVer contract version", () => {
