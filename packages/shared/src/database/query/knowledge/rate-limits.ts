@@ -2,6 +2,13 @@
  * Fixed-window rate limiter on Postgres — one atomic upsert per call, no Redis.
  * A row's window resets when it's older than `windowSeconds`; otherwise the
  * counter increments. `allowed` is false once the count exceeds `limit`.
+ *
+ * The stored key is qualified by the current tenant. `rate_limits.key` is the
+ * primary key across all tenants while the table is under row-level security,
+ * so an unqualified key let one principal's bucket in tenant A collide with its
+ * bucket in tenant B: the upsert hit A's row from B and failed the RLS check
+ * (42501), aborting the caller's transaction. Counting per tenant keeps every
+ * tenant's buckets apart without a schema change.
  */
 
 import type { Transaction } from "@agenticmind/shared/database/client"
@@ -20,7 +27,11 @@ export const checkRateLimit = (props: {
     (async () => {
       const res = await props.tx.execute(sql`
         INSERT INTO rate_limits (key, window_start, count)
-        VALUES (${props.key}, now(), 1)
+        VALUES (
+          coalesce(current_setting('app.current_tenant', true), '') || ':' || ${props.key},
+          now(),
+          1
+        )
         ON CONFLICT (key) DO UPDATE SET
           count = CASE
             WHEN rate_limits.window_start < now() - make_interval(secs => ${props.windowSeconds})
