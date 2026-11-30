@@ -47,34 +47,135 @@ export const detectInjection = (text: string): { injection: boolean; pattern?: s
   return { injection: false }
 }
 
-/** PII detectors. Order matters (card before phone -- both are digit runs). */
-export const PII_PATTERNS: readonly { kind: string; re: RegExp }[] = [
-  { kind: "email", re: /[\p{L}0-9._%+-]+@[\p{L}0-9.-]+\.[\p{L}]{2,}/giu },
-  { kind: "credit_card", re: /\b(?:\d[ -]?){13,16}\b/g },
-  { kind: "ssn", re: /\b\d{3}-\d{2}-\d{4}\b/g },
-  { kind: "ipv4", re: /\b(?:\d{1,3}\.){3}\d{1,3}\b/g },
-  { kind: "phone", re: /\+?\d[\d().\s-]{8,}\d/g },
-]
+/**
+ * PII detectors. Each pattern proposes a candidate and `valid` decides whether
+ * it really is that kind of PII, so dates, timestamps, versions and money
+ * amounts are not rewritten as phone numbers or cards. Order matters: card
+ * before phone (both are digit runs). Every pattern starts with a negative
+ * lookbehind on its own leading class, so a long run of that class is scanned
+ * once from its start instead of once per position (linear, not quadratic).
+ */
+const digitsOf = (s: string): string => s.replaceAll(/\D/gu, "")
+
+const luhn = (digits: string): boolean => {
+  let sum = 0
+  let alt = false
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = (digits.codePointAt(i) ?? 48) - 48
+    if (alt) {
+      n *= 2
+      if (n > 9) {
+        n -= 9
+      }
+    }
+    sum += n
+    alt = !alt
+  }
+  return sum % 10 === 0
+}
+
+// Built from code points: NBSP and narrow NBSP are thousands separators in
+// several locales, and must not live in the source as invisible characters.
+const NBSP = String.fromCodePoint(0xa0)
+const NARROW_NBSP = String.fromCodePoint(0x20_2f)
+const DATE_SHAPE =
+  /(?:^|\D)(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{2,4})(?:\D|$)/u
+const THOUSANDS_SHAPE = new RegExp(
+  String.raw`^\d{1,3}(?:[ .${NBSP}${NARROW_NBSP}]\d{3})+(?:[.,]\d{1,2})?$`,
+  "u",
+)
+
+const isPhone = (m: string): boolean => {
+  const n = digitsOf(m).length
+  if (n < 9 || n > 15) {
+    return false
+  }
+  if (DATE_SHAPE.test(m)) {
+    return false
+  }
+  const t = m.trim()
+  if (t.startsWith("+")) {
+    return true
+  }
+  if (/\(\d{2,5}\)/u.test(t)) {
+    return !THOUSANDS_SHAPE.test(t)
+  }
+  if (THOUSANDS_SHAPE.test(t)) {
+    return false
+  }
+  return /^0\d/u.test(t) && /[\s-]/u.test(t)
+}
+
+const CARD_PREFIX = /^(?:4|5[1-5]|2[2-7]|3[47]|6)/u
+
+const isCard = (m: string): boolean => {
+  const d = digitsOf(m)
+  if (d.length < 13 || d.length > 19) {
+    return false
+  }
+  const grouped =
+    /^\d{4}(?:[ -]\d{4}){2,3}(?:[ -]?\d{1,3})?$/u.test(m) || /^\d{4}[ -]\d{6}[ -]\d{5}$/u.test(m)
+  const plain = /^\d+$/u.test(m)
+  if (!grouped && !plain) {
+    return false
+  }
+  if (plain && d.length === 13) {
+    return false
+  }
+  return CARD_PREFIX.test(d) && luhn(d)
+}
+
+const always = (): boolean => true
+
+export const PII_PATTERNS: readonly { kind: string; re: RegExp; valid: (m: string) => boolean }[] =
+  [
+    {
+      kind: "email",
+      re: /(?<![\p{L}0-9._%+-])[\p{L}0-9._%+-]+@[\p{L}0-9.-]+\.\p{L}{2,}/giu,
+      valid: always,
+    },
+    { kind: "credit_card", re: /(?<![\d.,])\d(?:[ -]?\d){12,18}(?!\d)/gu, valid: isCard },
+    { kind: "ssn", re: /(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])/gu, valid: always },
+    {
+      kind: "ipv4",
+      re: /(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\.?\d)/gu,
+      valid: always,
+    },
+    {
+      kind: "phone",
+      re: /(?<![\p{L}\p{N}+:.])\+?\(?\d[\d\s().-]{6,}\d(?![\p{L}\p{N}:])/gu,
+      valid: isPhone,
+    },
+  ]
 
 export const findPii = (text: string): { kind: string; match: string }[] => {
   const out: { kind: string; match: string }[] = []
-  for (const { kind, re } of PII_PATTERNS) {
+  for (const { kind, re, valid } of PII_PATTERNS) {
     for (const m of text.matchAll(re)) {
-      out.push({ kind, match: m[0] })
+      if (valid(m[0])) {
+        out.push({ kind, match: m[0] })
+      }
     }
   }
   return out
 }
 
-/** Replaces detected PII with [redacted:<kind>]. Returns the redacted text + kinds found. */
+/**
+ * Replaces detected PII with [redacted:<kind>]. Returns the redacted text +
+ * kinds found. Uses a replace callback (no `test` on a global regex, whose
+ * shared `lastIndex` made the old version skip matches on repeated calls).
+ */
 export const redactPii = (text: string): { redacted: string; found: string[] } => {
   let redacted = text
   const found = new Set<string>()
-  for (const { kind, re } of PII_PATTERNS) {
-    if (re.test(redacted)) {
+  for (const { kind, re, valid } of PII_PATTERNS) {
+    redacted = redacted.replace(re, (m) => {
+      if (!valid(m)) {
+        return m
+      }
       found.add(kind)
-      redacted = redacted.replace(re, `[redacted:${kind}]`)
-    }
+      return `[redacted:${kind}]`
+    })
   }
   return { redacted, found: [...found] }
 }
