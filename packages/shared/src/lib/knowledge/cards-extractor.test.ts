@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import {
   buildExtractionPrompt,
   dropUngroundedCards,
+  rawExtractionSchema,
   validateExtraction,
   validateRawCard,
 } from "./cards-extractor"
@@ -135,5 +136,42 @@ describe("validateExtraction", () => {
     })
     expect(cards).toHaveLength(1)
     expect(cards[0]?.subjectValue).toBe("Alice")
+  })
+})
+
+// Production 2026-12: the model left subject_type/subject_value off some cards. Validating
+// every card at the call made the whole extraction fail, so the material got no cards at all.
+describe("one malformed card drops only itself", () => {
+  const valid = {
+    kind: "fact",
+    subject_type: "Person",
+    subject_value: "Alice",
+    predicate: "works_at",
+    value: "Acme",
+    body: "Alice works at Acme.",
+    confidence: 0.9,
+  }
+  const response = {
+    cards: [
+      valid,
+      { kind: "qa", question: "Who runs it?", body: "Alice.", confidence: 0.8 },
+      { ...valid, subject_value: "Bob", confidence: "high" },
+    ],
+  }
+
+  it("the call-level schema accepts a response with malformed cards", () => {
+    const parsed = rawExtractionSchema.safeParse(response)
+    expect(parsed.success).toBe(true)
+  })
+
+  it("keeps the valid card and drops each malformed one", () => {
+    const parsed = rawExtractionSchema.parse(response)
+    const cards = validateExtraction(parsed)
+    expect(cards.map((c) => c.subjectValue)).toEqual(["Alice"])
+  })
+
+  it("still rejects a response that is not a cards envelope", () => {
+    expect(rawExtractionSchema.safeParse({ items: [] }).success).toBe(false)
+    expect(rawExtractionSchema.safeParse({ cards: "none" }).success).toBe(false)
   })
 })
