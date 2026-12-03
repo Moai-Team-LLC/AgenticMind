@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@agenticmind/shared": "*",
-    "@hono/node-server": "^1.19.17",
+    "@hono/node-server": "^2.1.11",
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@opentelemetry/exporter-trace-otlp-http": "^0.219.0",
     "@opentelemetry/resources": "^2.8.0",
