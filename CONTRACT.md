@@ -44,6 +44,9 @@ Every tool runs inside the caller's tenant: the tenant comes from the verified
 token (`mcp_tokens.tenant_id`), or for the static `MCP_API_KEY` from
 `MCP_API_KEY_TENANT`. A credential without a tenant is refused with
 `unauthorized: token has no tenant`; there is no fallback to the default tenant.
+The `hitl_*` tools run only in the default tenant: `hitl_requests` has no
+`tenant_id` yet, so a call from any other tenant is refused with
+`<tool>: human-in-the-loop is available only in the default tenant`.
 
 `kl_ingest` with `idempotencyKey` (1–200 characters of `A-Za-z0-9:._#-`) is
 idempotent per tenant: a repeated key returns the material stored under it with

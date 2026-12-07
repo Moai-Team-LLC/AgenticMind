@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net"
 import type { PoolClient } from "pg"
 
 import { createClient, withTenant } from "@agenticmind/shared/database/client"
+import { DEFAULT_TENANT_ID } from "@agenticmind/shared/database/schema/knowledge/_tenant"
 import { resetChatProviderForTests } from "@agenticmind/shared/lib/ai/chat"
 import { resetEmbeddingsProviderForTests } from "@agenticmind/shared/lib/ai/embeddings"
 import { aiSettings } from "@agenticmind/shared/settings/ai-settings"
@@ -166,6 +167,9 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
   let rtHelper: typeof RtRoleHelper
   const jtis: string[] = []
   const tokens: Record<"A" | "B", string> = { A: "", B: "" }
+  // A default-tenant token with hitl:request: the control for the hitl tenant gate.
+  let defaultToken = ""
+  const hitlIds: string[] = []
   const sqlErrors: { code: string; message: string }[] = []
   const called = new Set<string>()
   const restore: (() => void)[] = []
@@ -320,6 +324,23 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
         [minted.jti, PRINCIPAL, minted.expiresAt.toISOString(), tenant, SCOPES],
       )
     }
+    const mintedDefault = await jwt.mintMcpToken({ userUuid: PRINCIPAL, ttlDays: 1 })
+    if (mintedDefault === null) {
+      throw new Error("mint failed: AUTH_SECRET not applied")
+    }
+    jtis.push(mintedDefault.jti)
+    defaultToken = mintedDefault.token
+    await admin.query(
+      `insert into mcp_tokens (jti, user_uuid, label, expires_at, tenant_id, scopes)
+       values ($1, $2, 'isolation-test', $3::timestamptz, $4, $5::text[])`,
+      [
+        mintedDefault.jti,
+        PRINCIPAL,
+        mintedDefault.expiresAt.toISOString(),
+        DEFAULT_TENANT_ID,
+        ["knowledge:read", "hitl:request"],
+      ],
+    )
   }, 60_000)
 
   afterAll(async () => {
@@ -341,6 +362,11 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
       }
     }
     await admin.query("delete from mcp_tokens where jti = any($1::text[])", [jtis])
+    // The default-tenant control wrote one hitl request and one rate-limit row.
+    await admin.query("delete from hitl_requests where id = any($1::uuid[])", [hitlIds])
+    await admin.query("delete from rate_limits where key = $1", [
+      `${DEFAULT_TENANT_ID}:${PRINCIPAL}`,
+    ])
     for (const undo of restore.toReversed()) {
       undo()
     }
@@ -465,6 +491,29 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
     expect(await tenantCount("materials", TENANT_A, `id = '${material.materialId}'`)).toBe(1)
     const forgetMaterial = await call(tokens.A, "kl_forget", { id: material.materialId })
     expect(forgetMaterial.isError, forgetMaterial.text).toBe(false)
+
+    // hitl_requests has no tenant_id yet: the hitl tools refuse every tenant but the default.
+    for (const [name, args] of [
+      ["hitl_request", { question: `iso hitl ${TAG}?` }],
+      ["hitl_get", { id: randomUUID() }],
+      ["hitl_respond", { id: randomUUID(), answer: "no" }],
+    ] as const) {
+      for (const bearer of [tokens.A, tokens.B]) {
+        const refused = await call(bearer, name, args)
+        expect(refused, name).toEqual({
+          isError: true,
+          text: `${name}: human-in-the-loop is available only in the default tenant`,
+          json: null,
+        })
+      }
+    }
+    // Control: in the default tenant the same request is served and readable by its requester.
+    const asked = await call(defaultToken, "hitl_request", { question: `iso hitl ${TAG}?` })
+    expect(asked.isError, asked.text).toBe(false)
+    const hitlId = (asked.json as { id: string }).id
+    hitlIds.push(hitlId)
+    const polled = await call(defaultToken, "hitl_get", { id: hitlId })
+    expect(polled.json, polled.text).toMatchObject({ id: hitlId, status: "pending" })
 
     const calledNames = [...called].toSorted()
     console.log(`[isolation] called: ${calledNames.join(", ")}`)

@@ -29,6 +29,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Rate limits per tenant.** One principal holding tokens in two tenants no
   longer collides on a single rate-limit row (which failed the RLS check and
   aborted `kl_ingest`, `kl_ask_global` and `mem_write` in the second tenant).
+- **Human-in-the-loop stays in the default tenant.** `hitl_requests` has no
+  `tenant_id` yet, so the boot role guard lists it as a global table and the
+  `hitl_request`, `hitl_respond` and `hitl_get` tools refuse every other tenant
+  (`<tool>: human-in-the-loop is available only in the default tenant`).
 
 ### Added
 

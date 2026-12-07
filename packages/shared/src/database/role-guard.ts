@@ -33,6 +33,10 @@ export const GLOBAL_TABLES: ReadonlyMap<string, string> = new Map([
   ["assurance_runs", "default-tenant assurance history"],
   // Hook audit trail written by the audit endpoint: tool-call metadata only.
   ["tool_audit_events", "tool-call audit metadata"],
+  // Human-in-the-loop queue. It has no tenant_id yet, so the hitl_* tools
+  // refuse every tenant but the default one (apps/server/src/mcp.ts), and the
+  // remediation proposals come from the default-tenant drift sweep.
+  ["hitl_requests", "default-tenant human-in-the-loop queue"],
 ])
 
 /** Valid unquoted SQL role identifier, same rule as withTenant. */

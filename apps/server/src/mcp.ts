@@ -18,6 +18,7 @@ import type { z } from "zod"
 
 import { withTenant } from "@agenticmind/shared/database/client"
 import { checkMcpToken } from "@agenticmind/shared/database/query/knowledge/mcp-tokens"
+import { DEFAULT_TENANT_ID } from "@agenticmind/shared/database/schema/knowledge/_tenant"
 import { AUDIT_WRITE_SCOPE } from "@agenticmind/shared/lib/audit/hook-event"
 import {
   parseAnswerPolicy,
@@ -154,6 +155,23 @@ const runTenantScoped = async <T>(
 }
 
 /**
+ * The hitl_* tools run only in the default tenant. hitl_requests has no
+ * tenant_id yet (it is in the boot guard's GLOBAL_TABLES), so a request from any
+ * other tenant would land where every tenant's hitl_respond could answer it.
+ */
+const runHitlScoped = async <T>(
+  name: string,
+  extra: ToolExtra,
+  run: (deps: McpToolDeps) => Promise<T>,
+): Promise<T> => {
+  const tenantId = extra.authInfo?.extra?.tenantId?.trim() ?? ""
+  if (tenantId !== "" && tenantId !== DEFAULT_TENANT_ID) {
+    throw new Error(`${name}: human-in-the-loop is available only in the default tenant`)
+  }
+  return runTenantScoped(extra, run)
+}
+
+/**
  * Registers one knowledge tool. The two `as never` casts bridge a purely
  * type-level mismatch between the app's zod v4 and the SDK's own zod identity;
  * we `safeParse` inside so the handler always receives validated args.
@@ -250,7 +268,9 @@ const buildHandler = (limits: McpLimits) =>
         hitlRequestInput,
         async (args, extra) => {
           try {
-            return jsonContent(await runTenantScoped(extra, async (d) => hitlRequest(d, args)))
+            return jsonContent(
+              await runHitlScoped("hitl_request", extra, async (d) => hitlRequest(d, args)),
+            )
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "hitl_request failed")
           }
@@ -265,7 +285,9 @@ const buildHandler = (limits: McpLimits) =>
         hitlRespondInput,
         async (args, extra) => {
           try {
-            return jsonContent(await runTenantScoped(extra, async (d) => hitlRespond(d, args)))
+            return jsonContent(
+              await runHitlScoped("hitl_respond", extra, async (d) => hitlRespond(d, args)),
+            )
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "hitl_respond failed")
           }
@@ -280,7 +302,9 @@ const buildHandler = (limits: McpLimits) =>
         hitlGetInput,
         async (args, extra) => {
           try {
-            return jsonContent(await runTenantScoped(extra, async (d) => hitlGet(d, args)))
+            return jsonContent(
+              await runHitlScoped("hitl_get", extra, async (d) => hitlGet(d, args)),
+            )
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "hitl_get failed")
           }
