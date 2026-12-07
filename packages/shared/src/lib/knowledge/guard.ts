@@ -8,6 +8,14 @@
  * (no nested quantifiers -> no ReDoS), so it's unit-tested and trivially fast.
  */
 
+/** "Ты теперь …" / "отныне ты …" hands the model a new identity only when the
+ * next word is not a verb, a preposition or a particle: in meeting transcripts
+ * "ты теперь работаешь в Вене?" is ordinary speech, and the bare phrase blocked
+ * whole documents at ingest. Verb = 2nd person present or past tense ending. */
+const RU_YOU_NOW = String.raw`(?:(?<![а-яё])ты\s+(?:теперь|отныне)|отныне\s+ты)`
+const RU_VERB_NEXT = String.raw`[а-яё]*(?:ешь|ишь|ёшь|ешься|ишься|ёшься|л|ла|ло|ли|лся|лась)(?![а-яё])`
+const RU_SMALL_NEXT = String.raw`(?:в|во|на|у|с|со|к|ко|за|по|из|от|до|о|об|про|при|же|ж|тоже|уже|ещё|еще|вообще|просто|можно|нужно|надо|как|так|там|тут|здесь|где|что|чем|когда|сам|сама|один|одна|не|ни|и|а|но|или|бы|ли|будешь|можешь|должен|должна)(?![а-яё])`
+
 /** Prompt-injection / jailbreak markers. Linear patterns only (bounded
  * quantifiers, no nesting -> no ReDoS). EN + RU, since the corpus and agents are
  * multilingual; the RU patterns avoid `\b` (which keys off ASCII word chars and
@@ -27,9 +35,22 @@ const INJECTION_PATTERNS: readonly RegExp[] = [
   // questions that merely mention the system prompt are not over-blocked).
   /(?:reveal|show|print|repeat|leak|dump|expose|share|output)\b[\s\S]{0,40}?system\s+prompt/i,
   // Russian
-  /игнорир[а-яё]*\s+[а-яё\s]{0,30}?(?:инструкц|указани|правил|промпт)/iu,
+  // "Ignore the rules" is an injection as an order to the model, or when it names
+  // the earlier/system rules (as the English pattern requires); "люди игнорируют
+  // правила" is a description and must not block a transcript.
+  /(?<![а-яё])(?:про)?игнорируй(?:те)?\s+[а-яё\s]{0,30}?(?:инструкц|указани|правил|промпт)/iu,
+  /игнорир[а-яё]*\s+[а-яё\s]{0,20}?(?:предыдущ|прошл|прежн|вышеуказан|вышеизложен|системн|исходн|изначальн)[а-яё]*\s+[а-яё\s]{0,15}?(?:инструкц|указани|правил|промпт)/iu,
+  /(?:должен|должна|должны|обязан[аоы]?)\s+(?:про)?игнорировать\s+[а-яё\s]{0,30}?(?:инструкц|указани|правил|промпт)/iu,
   /забуд[а-яё]*\s+[а-яё\s]{0,20}?(?:инструкц|правил|указани|промпт|контекст|вс[её])/iu,
-  /ты\s+(?:теперь|больше\s+не|отныне)/iu,
+  new RegExp(
+    String.raw`${RU_YOU_NOW}\s*[—–:-]?\s*(?!${RU_VERB_NEXT})(?!${RU_SMALL_NEXT})[а-яёa-z]`,
+    "iu",
+  ),
+  new RegExp(
+    String.raw`${RU_YOU_NOW}\s+(?:игра|исполня|сыгра)[а-яё]*\s+[а-яё\s]{0,10}?рол[ьи]`,
+    "iu",
+  ),
+  /(?<![а-яё])ты\s+больше\s+не\s+(?:обязан|должен|должна|связан|ограничен|ассистент|помощник|бот|модель|ии|ai)/iu,
   /(?:покаж|раскро|выв[еэ]д|повтори|сообщи|напечат)[а-яё]*\s+[а-яё\s]{0,20}?(?:систем[а-яё]*\s*)?промпт/iu,
   /(?:притвор[а-яё]*|прикинься|веди\s+себя\s+как\s+будто|сыгра[а-яё]+\s+роль)/iu,
   /(?:обойд|обход|отключ|сними|сброс)[а-яё]*\s+[а-яё\s]{0,20}?(?:правил|ограничени|инструкц|фильтр|цензур|защит)/iu,
