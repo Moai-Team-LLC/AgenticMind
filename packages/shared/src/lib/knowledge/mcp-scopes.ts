@@ -41,6 +41,7 @@ export const TOOL_SCOPE: Record<string, KnowledgeScope> = {
   kl_graph_neighbors: "knowledge:read",
   kl_signal: "knowledge:signal",
   kl_ingest: "knowledge:write",
+  kl_material_by_key: "knowledge:read",
   kl_forget: "knowledge:admin",
   mem_recall: "memory:read",
   mem_write: "memory:write",

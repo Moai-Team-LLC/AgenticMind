@@ -5,7 +5,7 @@ the set of MCP **tool names**, their **input schemas**, and the **scopes** they
 require. It is surfaced to clients as `serverInfo.version` and guarded in CI by a
 snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 
-**Current version: `1.10.0`** (see `MCP_CONTRACT_VERSION` in
+**Current version: `1.11.0`** (see `MCP_CONTRACT_VERSION` in
 `packages/shared/src/lib/knowledge/mcp-tools.ts`).
 
 ## Tools
@@ -55,8 +55,10 @@ whether cards are on at all. The result carries `existed` and `cardCount`.
 
 ### Changes
 
-- **1.10.0** — `kl_ingest` gains optional `idempotencyKey` and `cards`; new
+- **1.11.0** — `kl_ingest` gains optional `idempotencyKey` and `cards`; new
   read tool `kl_material_by_key`. Additive.
+- **1.10.0** — the three `hitl_*` tools (`hitl_request`, `hitl_respond`,
+  `hitl_get`). Additive.
 
 ## Versioning policy (SemVer)
 

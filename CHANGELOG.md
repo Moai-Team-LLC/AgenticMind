@@ -33,7 +33,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `kl_ingest`: optional `idempotencyKey` and `cards`; results carry `existed`
-  and `cardCount`. New read tool `kl_material_by_key`. MCP contract `1.10.0`.
+  and `cardCount`. New read tool `kl_material_by_key`. MCP contract `1.11.0`.
 - `apps/server/scripts/mint-token.ts` (`--tenant` and `--out` required; the
   token goes only into a new 0600 file) and `revoke-token.ts --jti`.
 - `KNOWLEDGE_MEMORY_PII_REDACTION=redact|off` for `mem_write` (default redact).
