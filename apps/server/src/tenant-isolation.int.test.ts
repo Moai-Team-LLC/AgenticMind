@@ -627,8 +627,11 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
     it("rejects a key outside the allowed alphabet", async () => {
       const bad = await ingest(tokens.A, "has space", `bad-${TAG}`)
       expect(bad.isError).toBe(true)
-      expect(bad.text.startsWith("MCP error -32602: Input validation error"), bad.text).toBe(true)
-      expect(bad.text).toContain('"idempotencyKey"')
+      // The whole refusal, as the MCP SDK words it: the key fails the schema before any write.
+      expect(bad.text).toBe(
+        "MCP error -32602: Input validation error: Invalid arguments for tool kl_ingest: " +
+          "Invalid string: must match pattern /^[A-Za-z0-9:._#-]{1,200}$/u at idempotencyKey",
+      )
       expect(await keyed(TENANT_A, "has space")).toBe(0)
     })
   })
