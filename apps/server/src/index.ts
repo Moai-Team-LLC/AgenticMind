@@ -11,7 +11,9 @@
 
 import { enforceDbRoleGuard } from "@agenticmind/shared/database/role-guard"
 import { isClientDisconnectError } from "@agenticmind/shared/lib/client-disconnect"
+import { resolveActiveProfile } from "@agenticmind/shared/lib/profile"
 
+import { bootRefusals } from "@/boot"
 import { hooksAuditFetch } from "@/hooks-audit"
 import { mcpFetch } from "@/mcp"
 import { initTracing } from "@/tracing"
@@ -42,6 +44,23 @@ process.on("uncaughtException", (err: Error) => {
   console.error("[SERVER] uncaughtException — exiting:", err)
   process.exit(1)
 })
+
+// Resolve the deployment profile before serving. An unknown AGENTICMIND_PROFILE
+// refuses to start rather than silently running as `standard`.
+const profile = resolveActiveProfile()
+if (profile.isErr()) {
+  console.error(`[SERVER] ${profile.error.message} — refusing to start`)
+  process.exit(1)
+}
+console.log(`[SERVER] profile: ${profile.value}`)
+const refusals = await bootRefusals(profile.value)
+if (refusals.length > 0) {
+  for (const reason of refusals) {
+    console.error(`[SERVER] ${reason}`)
+  }
+  console.error("[SERVER] boot checks failed — refusing to start")
+  process.exit(1)
+}
 
 const PORT = Number(process.env.PORT ?? 3000)
 

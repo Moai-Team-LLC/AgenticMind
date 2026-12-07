@@ -37,12 +37,270 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `apps/server/scripts/mint-token.ts` (`--tenant` and `--out` required; the
   token goes only into a new 0600 file) and `revoke-token.ts --jti`.
 - `KNOWLEDGE_MEMORY_PII_REDACTION=redact|off` for `mem_write` (default redact).
+- **The eval gate reports what a run cost.** Token usage is now also totalled
+  per process and per model, fed from the same point as the per-call usage span;
+  `bun run eval` (and the weekly eval-gate log and job summary) ends with one
+  line per model and a `Usage: … tokens` total, with a `≈ $` estimate at OpenAI
+  list prices for the default models. Nothing in an MCP response changes.
+- **Per-failure-mode floors for the eval gate.** `BASELINE_MODE_FLOORS`
+  (`{"faithfulness":0.8}` in the weekly workflow) fails the gate when one mode
+  falls under its floor, so a weak bucket cannot hide behind the overall rate —
+  the first live run passed at 229/234 with faithfulness at 2/5. An invalid floor
+  or `BASELINE_PASS_RATE` (e.g. `80%`, which used to mean "never fail") stops the
+  run before any model call.
 
 ### Fixed
 
 - PII scrubber: candidates are validated (Luhn for cards, phone shape) so
   dates, versions, amounts and ids are no longer redacted, and the scan is
   linear (a hostile 100k-character input took seconds).
+- **A manual eval-gate run restricted with `only` no longer fails on floors it
+  never measured.** With `EVAL_ONLY` set, a floor on a mode the run does not select
+  is skipped and printed as `floor N% not applied — mode not selected by EVAL_ONLY`
+  instead of failing the gate as "no case of it ran". `EVAL_ONLY` is now validated
+  too: a mode no case has stops the run before any model call (exit 2) — before, a
+  typo ran zero cases and printed "Eval gate passed".
+- **The faithfulness abstain cases test what each configuration promises.**
+  `faith-3/4/5` expected the engine to refuse out-of-corpus questions on a run
+  without an answer policy — behaviour the default deployment deliberately does not
+  have ("surface, don't decide", `docs/evals.md`), so they failed on a healthy
+  engine. They now assert the default signal (0 citations, `status: unsupported`),
+  and new `faith-6/7/8` assert the refusal under a case-level `answerPolicy`
+  (`EvalCase.answerPolicy`, passed to the engine by `eval.ts`, `ablate.ts` and
+  `tune.ts`). Engine behaviour is unchanged.
+- **The eval-gate can actually run.** Its seed and eval steps (and `bun run
+  eval` / `seed-eval`) run the scripts with `tsx`, i.e. on Node, but the scripts
+  used Bun's `import.meta.dir`, which is undefined there — both steps would have
+  crashed on the first run with a key. Scripts now use `import.meta.dirname`
+  (Node ≥ 20.11 and Bun), and a test fails when any script launched with `tsx`
+  uses a Bun-only API.
+- **eval-gate reports a bad key instead of hanging.** A free preflight
+  (`GET /models`, no tokens) fails the run with `NOT RUN — the provider rejected
+  CHAT_API_KEY` or `could not reach the provider`; before, every model call
+  would retry for up to a minute and the job sat "running" for hours. The job is
+  also bounded to 90 minutes.
+- **`bun run build-eval` no longer deletes the hand-written eval cases.** It
+  rewrote `eval/cases.json` from its four generated modes alone, so a re-run
+  silently dropped all 15 hand-written cases (every `faithfulness`,
+  `indirect_injection`, `stale_version`, `pii_leak`, … case) and still exited 0.
+  It now keeps them verbatim and refuses to write when any existing case id would
+  be lost, unless that id is named in `EVAL_CASES_ALLOW_DROP`. The file's
+  formatting is normalized once by this change; its content is unchanged.
+- **A failed eval case shows what the engine answered.** `bun run eval` prints a
+  one-line answer excerpt (≤200 characters) under each failure, so a brittle
+  phrase assertion can be told from a wrong answer from the log alone.
+
+## [0.14.1] — 2026-10-26
+
+The **hardening** patch: security fixes for v0.14.0 and a `strict` profile that
+turns them into refusals. Every new refusal is opt-in under
+`AGENTICMIND_PROFILE=strict`; `standard` (the default) keeps 0.14.0's behaviour,
+with three visible exceptions: the boot log names the active profile, unverified
+database TLS prints a warning at boot, and `hitl_request.context` is capped at
+100 keys / 64 KiB. No migrations, no new required environment variables, MCP
+contract unchanged (`1.10.0`).
+
+Upgrading: images are published as `:0.14.1` and `:latest`, so deployments on
+`AGENTICMIND_TAG=latest` (the `deploy/` default) pick this up on their next pull.
+To harden a deployment, set `AGENTICMIND_PROFILE=strict`, connect as a LOGIN role
+without `BYPASSRLS` (`deploy/docker-compose.strict.yml` provisions one), and set
+`DATABASE_SSL_CA` for managed Postgres — see
+[security model → strict profile](docs/security-model.md#strict-profile). The
+weekly `eval-gate` now fails while the `CHAT_API_KEY` secret is unset, instead of
+passing without running.
+
+### Security
+
+- **MCP SDK 1.29.0 → 1.32.1** (GHSA-46jr-4wx8-v453: one request within the
+  default size limit could exhaust server memory during validation). A root
+  `overrides` entry keeps a single SDK copy: `mcp-handler@1.1.0` pins its peer to
+  `1.26.0`, and without the override the package manager installs a second,
+  vulnerable copy under `mcp-handler`, which is the one that builds the server.
+  Upgrading alone changes nothing: set the limits below (on by default in
+  `strict`).
+- **Zod 4.4.3 → 4.6.7** (GHSA-mrhx-c7xc-m3w5: an array schema accumulated one
+  issue object per failing element with no cap). The MCP SDK carried its own
+  nested Zod 4.4.3, which parses every incoming JSON-RPC message; the root
+  `overrides` entry now pins one Zod copy as well.
+- **Dependencies by reachability.** A new gate, `bun run audit:reachable` (in
+  CI), bundles the server and worker entry points, intersects their import
+  graphs with `bun audit`, and fails on any advisory in a package a running
+  service imports unless `scripts/audit-allowlist.json` records why no input
+  reaches it. Fixed what it found reachable: `@hono/node-server` → 1.19.17,
+  OpenTelemetry → `sdk-trace-node`/`resources` 2.8 + exporter 0.219 (core ≥ 2.8,
+  unbounded W3C Baggage parsing), `fast-uri` → 3.1.9 (via `ajv`), `ai` → 6.0.299
+  and `@ai-sdk/openai-compatible` → 2.0.87 (`provider-utils` ≥ 4.0.33). Root
+  `overrides` keep single copies of `@hono/node-server` and `fast-uri` (the SDK
+  held older nested ones). `sharp` (libvips/libheif/librsvg advisories) is
+  bundled through `@huggingface/transformers` but no service decodes images, so
+  it is accepted with that reason until the next embedding re-validation.
+  The remaining reported advisories are in dev tooling and CLI-only parsers, in
+  no service's import graph.
+- **xlsx 0.18.5 → 0.20.3** from the official SheetJS archive, pinned with its
+  integrity hash in the lockfile (GHSA-4r6h-8v6p-xvw6 prototype pollution,
+  GHSA-5pgg-2g8v-p4x9 ReDoS). The parser is reachable only from the
+  `scripts/ingest.ts` CLI, not from the server or worker; it is kept so CLI
+  ingestion of `.xlsx` keeps working.
+- **Every collection in every MCP tool input is bounded.** The one unbounded
+  field, `hitl_request.context` (free-form JSON), is now capped at 100
+  top-level keys and 64 KiB serialized, advertised to clients as
+  `maxProperties`. This applies in both profiles — the only `standard`-visible
+  tightening in this release, far above any legitimate context. A test walks
+  every tool schema from the registry and fails on any array, map or free-form
+  value without a bound.
+
+### Fixed
+
+- **The worker refuses cleanly.** An unknown profile or unverified TLS in
+  `strict` used to crash the worker with a stack trace from an import (its job
+  modules open the database pool when they load); it now prints
+  `[WORKER] … — refusing to start` and exits 1, like the server.
+- **Static `MCP_API_KEY` scopes documented correctly.** The key grants
+  `knowledge:*` and `memory:*` read/write/admin and `audit:write`, not
+  `knowledge:signal`, `hitl:request` or `hitl:respond` — the docs said "all
+  scopes". Behaviour is unchanged; mint a JWT for the feedback loop and HITL.
+- **One Bun version everywhere.** `packageManager`, both Docker base images and
+  CI now pin Bun 1.3.12 (0.14.0 images ran 1.3.11 while CI tested 1.3.12); a
+  test fails when any of them drifts.
+- **eval-gate no longer passes when it did not run.** Without the
+  `CHAT_API_KEY` secret the weekly run used to skip every step and show green;
+  it now writes `eval-gate: SKIPPED` to the job summary and fails. A real run
+  reports `eval-gate: RAN — result: …`.
+- **CONTRACT.md matches the code again**: contract version `1.10.0` (was
+  documented as `1.4.0`), all 14 tools with their scopes and input fields
+  (`kl_compile_skill` and the three `hitl_*` tools were missing), every answer
+  `status`, `audit:write` and the `hitl:*` scopes; the stale `server.json`
+  registry section is replaced. The security model's scope table gains the same
+  rows. A test derives all of this from the tool registry and fails on drift.
+
+### Added
+
+- **Strict profile switch (`AGENTICMIND_PROFILE`).** `standard` (the default)
+  keeps today's behaviour for every existing deployment; `strict` is the
+  hardened profile the security fixes in this release hang off. The server and
+  worker print the active profile at boot, and an unknown value refuses to start
+  instead of silently running as `standard`. See
+  [security model → strict profile](docs/security-model.md#strict-profile).
+- **Strict: database role check at boot.** Superusers and `BYPASSRLS` roles skip
+  row-level security, so a server logged in as the bootstrap superuser had tenant
+  isolation silently off. In `strict` the server refuses to start unless the
+  login role (and `DATABASE_APP_ROLE`, if set) is subject to RLS, and also when
+  the check cannot run. `standard` runs no new query at boot.
+- **MCP input limits.** `MCP_MAX_REQUEST_BODY_BYTES` caps the `/mcp` body
+  (read with a byte counter, `413` before auth and parsing) and
+  `MCP_MAX_TOOL_INPUT_ELEMENTS` caps array elements + object keys per tool call
+  (checked before schema validation). Defaults in `strict`: 2 MiB and 10 000;
+  `standard` applies them only when set.
+- **Database TLS verification (`DATABASE_SSL_CA`).** A CA bundle (PEM text or a
+  path) to verify the database server certificate; setting it turns
+  verification on in every profile. `strict` verifies even without it (system
+  CAs) and refuses to start on unverified TLS. node-postgres lets `sslmode`/`ssl`
+  in `DATABASE_URL` override the pool's options, so the effective setting is
+  computed with node-postgres' own parser: `strict` refuses `sslmode=no-verify`
+  and URL TLS parameters next to `DATABASE_SSL=true`. `standard` keeps
+  `DATABASE_SSL=true` = encrypted but unverified, now with a boot warning;
+  verification becomes the default in 0.15. Both `sslmode=no-verify` and the
+  `ssl=no-verify` URL forms are recognised (and any `ssl` value node-postgres does
+  not know fails closed); `DATABASE_SSL_CA` must contain at least one certificate
+  that parses as X.509 (literal `\n` escapes from env dashboards are unescaped);
+  the `standard` warning is printed at boot.
+- **Answer policy: invalid vs unset, and missing signals.** A malformed
+  `KNOWLEDGE_ANSWER_POLICY` refuses to start in `strict` (it is still ignored
+  in `standard`, as before). New policy fields: `requireSemanticVerification`
+  (`review` | `block`) decides what happens when the Tier-B signal is absent —
+  until now `minSemanticGroundedness` was silently skipped then — and
+  `missingGroundedness` (`pass` | `block`) does the same for Tier-A against
+  `minGroundedness`, where a missing value used to count as 1.0. `strict`
+  defaults `missingGroundedness` to `block`. A boot warning flags
+  `requireSemanticVerification` with Tier-B off. `review` marks a `supported` /
+  `partial` answer `needs_review` but never overwrites `unsupported` or
+  `conflicted`.
+- **Strict: the acceptance gate fails closed.** With
+  `KNOWLEDGE_ACCEPTANCE_EVALUATOR` on, a card the judge returned no verdict for,
+  and every card of a batch whose judge call failed, used to be admitted as
+  `approved`. In `strict` they stay `candidate`, with the reason in
+  `confidence_reason`, so an unavailable evaluator produces no approved cards.
+  The mode follows the active profile inside the indexer itself, so no caller can
+  forget to pass it. `standard` is unchanged.
+- **`deploy/docker-compose.strict.yml`.** An overlay that keeps migrations on the
+  owner role, provisions a least-privilege `agenticmind_server` LOGIN role and
+  runs the server as it in `strict`. `gen-secrets.sh` now also writes
+  `AGENTICMIND_APP_DB_PASSWORD`. The base compose file is unchanged. CI renders
+  the overlay's provisioning SQL through Compose itself and runs it against the
+  migrated database, so a broken overlay fails the build.
+
+## [0.14.0] — 2026-08-03
+
+The **evidence** release: what an agent did stops being a log line and becomes a
+durable, queryable record — and where a decision needs a human, the loop now
+suspends on that record instead of hoping the process stays alive. Ships the
+assurance evidence plane (`POST /hooks/audit`), the durable human-in-the-loop
+engine (12-factor F7 / STANDARD Layer 5), the §4 skill compiler behind two
+decorrelated gates, and the verify-judge decorrelation the §1 audit demanded.
+
+Upgrading from 0.11.x: migrations `0009`–`0017` apply in one pass. `0009` drops
+the `kg_*` graph tables and `0011` re-creates them with tenant-isolation RLS —
+graph rows do NOT survive that round trip, so re-ingest if you had
+`KNOWLEDGE_GRAPHRAG_ENABLED` on. Everything from `0012` up is additive. No new
+required environment variables.
+
+### Added
+
+- **Assurance evidence plane + `POST /hooks/audit`.** Tool calls arrive over an
+  authenticated ingestion endpoint (body size capped — an unbounded body was a
+  memory-exhaustion vector) and land in `tool_audit_events` via the evidence
+  collector, so "which tool touched what, under whose authority" is a query
+  rather than a grep. Includes the **L3 judge-gated remediation ladder**,
+  hardened against five adversarial-review findings before merge.
+- **Durable human-in-the-loop engine (12-factor F7).** A HITL request is modeled
+  as a tool call the agent emits, suspending the loop on the durable substrate:
+  it survives both a long human wait and a killed process. Three tiers — the
+  request engine, the internal resume worker with a remediation gate, and the L3
+  producer that **auto-proposes** remediations from assurance drift for a human
+  to **approve**. Un-dormanting the remediation path never means acting without
+  a person.
+- **§4 skill compiler — `kl_compile_skill` MCP tool.** Compiles a corpus slice
+  into a SKILL.md behind gates that fail closed: **L1** structural, **L2**
+  faithfulness (every directive entailed by its own cited snippet — the skill is
+  a projection of the corpus, nothing invented), and a **completeness reviewer**
+  as a second, decorrelated judge covering what faithfulness structurally cannot
+  see: a critical "never do X" that *is* in the corpus and never reached the
+  skill. `corpusSnapshotId` is a deterministic content hash, so a recompile is
+  reproducible without a snapshot store.
+- **Eval-science AIUC-1 controls** in the AAL control catalog (calibrated
+  verification + ground-truth provenance, Standard v3.1 Part V), and a
+  **retrieval-ranking evaluation** with Recall@k / MRR and a gate.
+
+### Changed
+
+- **The verify judges no longer share a model family with the generator.** Two
+  same-family passes are one opinion twice; the §1 audit called this the
+  knowledge engine's CRITICAL finding. Judges now run decorrelated and at a
+  pinned temperature — a non-deterministic judge cannot be calibrated — and the
+  path **fails loud** rather than silently co-signing when decorrelation is not
+  actually configured.
+- **AgenticGateway is documented as the paved-road chat endpoint** (budgets,
+  measured routing, cache, evidence) when composing the AgenticProduct stack.
+  Comments only: `CHAT_BASE_URL`/`CHAT_API_KEY` keep working exactly as before.
+- AgenticSelfHealingCode removed from the documented ecosystem family.
+
+### Fixed
+
+- **Images are built on the tag push, not on the GitHub Release.** `release.yml`
+  cuts the Release with `GITHUB_TOKEN`, and GitHub raises no workflow-triggering
+  events for `GITHUB_TOKEN` actions — so `release: published` never reached
+  `release-images.yml`. **v0.12.0 and v0.13.0 have no images in GHCR at all**,
+  and `latest` sat on 0.11.0 for eight weeks. Earlier tags only built because a
+  human happened to re-publish the release by hand minutes later. Keying on the
+  tag push takes the token out of the causal chain. Self-hosters on `:latest`
+  move from 0.11.0 straight to 0.14.0 — read the migration note above first.
+- **The `no-unsafe-*` lint family is back on for production code**, with a test
+  that fails if it is ever silently disabled again. That family is the net for
+  an `any` — from a raw SQL row, parsed LLM JSON, or a cast — propagating into
+  typed code, which is precisely the hole `strict` tsc leaves open by design.
+- Defensive JSON parsing for non-OpenAI verify judges, and a wider output-leak
+  window that was producing false refusals.
+- Worktree-safe `commit-msg` hook.
 
 ## [0.13.0] — 2026-07-04
 

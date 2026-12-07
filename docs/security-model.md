@@ -35,8 +35,8 @@ forms are accepted:
 
 1. **Static `MCP_API_KEY`** — one shared key for simple single-tenant deployments. No
    minting, no DB row. Compared in **constant time** (`node:crypto` `timingSafeEqual`).
-   It is the trusted key, so it grants all scopes — use minted tokens when you want
-   least-privilege.
+   It grants `knowledge:read`/`write`/`admin`, `memory:read`/`write`/`admin` and `audit:write` — not `knowledge:signal`, `hitl:request` or `hitl:respond` (mint a JWT for the
+   feedback loop and human-in-the-loop) — use minted tokens when you want least-privilege.
 2. **Per-token `typ="mcp"` JWT** (HS256 over `AUTH_SECRET`) — minted with
    `scripts/issue-mcp-token.ts`. The JWT is verified **and** its `jti` is checked in the
    `mcp_tokens` registry. The check **fails closed**: an unknown, revoked, or expired
@@ -56,8 +56,12 @@ enforce their own scope inside the tool. Mint a token with only the scopes an ag
 | `kl_ingest` | `knowledge:write` | write |
 | `mem_write` | `memory:write` | write |
 | `kl_signal` | `knowledge:signal` | feedback |
+| `kl_compile_skill` | `knowledge:write` | write |
 | `kl_forget` | `knowledge:admin` | destructive |
 | `mem_forget` | `memory:admin` | destructive |
+| `hitl_request`, `hitl_get` | `hitl:request` | human-in-the-loop |
+| `hitl_respond` | `hitl:respond` | human decision (give it to the human-facing client, not the requesting agent) |
+| `POST /hooks/audit` (not MCP) | `audit:write` | evidence ingestion |
 
 Give a retrieval-only agent a `knowledge:read` token and it physically cannot ingest,
 delete, or write memory — the capability is absent from the token, not hidden behind a
@@ -79,11 +83,45 @@ tenant's data. Single-tenant deployments carry the default tenant and configure 
 > per transaction, downgrading the connection so the policy applies — no extra
 > credential or login role to manage. Verified by
 > `packages/shared/src/lib/knowledge/tenant-app-role.test.ts`.
+>
+> `SET LOCAL ROLE` covers only queries inside `withTenant`; token lookups and other
+> direct queries still run as the login role. The strict profile therefore requires
+> the **login** role itself to be a non-superuser without `BYPASSRLS` (for example a
+> LOGIN role granted `agenticmind_app`, as `deploy/docker-compose.strict.yml`
+> provisions) and refuses to start otherwise. Verified by
+> `packages/shared/src/database/role-check.test.ts`, which also boots the real
+> server against a superuser connection and expects the refusal.
+
+## Strict profile
+
+`AGENTICMIND_PROFILE=strict` is the hardened profile. The default, `standard`, keeps
+the behaviour existing deployments rely on; `strict` turns checks that `standard`
+only reports (or skips) into refusals. Both the server and the worker print the
+active profile at boot, and an unknown value refuses to start — a typo in the switch
+that is meant to harden a deployment must not quietly fall back to `standard`.
+
+| Check | `standard` | `strict` |
+| --- | --- | --- |
+| `AGENTICMIND_PROFILE` value | unset ⇒ `standard` | unknown value ⇒ refuses to start (both profiles) |
+| MCP request body | no limit unless `MCP_MAX_REQUEST_BODY_BYTES` | 2 MiB, `413` before auth and parsing |
+| MCP tool input elements | no limit unless `MCP_MAX_TOOL_INPUT_ELEMENTS` | 10 000 array elements + object keys per call, checked before schema validation |
+| Database TLS (`DATABASE_SSL=true`) | encrypted, certificate **not** verified — logs a warning; `DATABASE_SSL_CA` turns verification on | certificate verified (system CAs or `DATABASE_SSL_CA`); unverified TLS — including `sslmode=no-verify` or `ssl=no-verify` in `DATABASE_URL` — refuses to start |
+| `KNOWLEDGE_ANSWER_POLICY` malformed | ignored (no policy) | refuses to start |
+| Missing Tier-A groundedness vs `minGroundedness` | passes (`missingGroundedness: pass`) | blocks (`missingGroundedness: block` unless the policy says otherwise) |
+| Acceptance evaluator: missing verdict / judge failure | card admitted `approved` | card stays `candidate`, reason recorded |
+| Database login role | not checked | refuses to start if the role in `DATABASE_URL` (or `DATABASE_APP_ROLE`) is a superuser or `BYPASSRLS`, or if the check cannot run |
 
 ## Input & output guardrails
 
 - **Input:** every tool `safeParse`s its arguments against a Zod schema before the handler
-  runs. Invalid arguments return an error and never reach the engine.
+  runs. Invalid arguments return an error and never reach the engine. Ahead of that, the
+  request body and the number of elements in a call's arguments are bounded
+  (`MCP_MAX_REQUEST_BODY_BYTES`, `MCP_MAX_TOOL_INPUT_ELEMENTS`; on by default in `strict`),
+  so one request cannot exhaust memory during validation (GHSA-46jr-4wx8-v453). Every
+  array and map inside a tool's input schema also carries an explicit maximum, and
+  free-form JSON (`hitl_request.context`) is capped as a whole; a test walks every tool
+  schema from the registry and fails on any collection without a bound
+  (`packages/shared/src/lib/knowledge/mcp-input-bounds.test.ts`).
 - **Output:** `kl_ask_global` is citation-enforced (no source, no claim), refuses the
   unsupported parts of a question, and runs a faithfulness check; guard events are logged
   (`packages/shared/src/lib/knowledge/guard.ts`, `faithfulness.ts`). See the
@@ -104,7 +142,14 @@ tenant's data. Single-tenant deployments carry the default tenant and configure 
   so ingested text is not shipped to an embedding provider. Only the optional *synthesis*
   step calls your configured chat model.
 - **Managed Postgres / TLS.** For managed Postgres that requires SSL, set
-  `DATABASE_SSL=true`.
+  `DATABASE_SSL=true`, and `DATABASE_SSL_CA` (PEM text or a path) to the provider's CA
+  bundle so the server certificate is verified. Without a CA, `standard` encrypts but
+  does not verify the certificate and logs a warning at boot; `strict` verifies against
+  the system CAs and refuses to start on an unverified setting. node-postgres lets
+  `sslmode`/`ssl` in `DATABASE_URL` override these options, so the effective setting is
+  computed with node-postgres' own parser, and `strict` refuses `sslmode=no-verify` / `ssl=no-verify` and
+  URL TLS parameters alongside `DATABASE_SSL=true`. Verification becomes the default in
+  every profile in 0.15.
 
 ## Supply chain
 
@@ -154,8 +199,8 @@ Identity and tenant are derived from the **verified token, never the model**, an
 security enforces isolation below the application (see *Tenant isolation* above). Tokens are
 scoped, short-lived (JWT `exp`), and revocable. Full **OAuth 2.1 + external IdP**
 (audience-bound, no over-scoping) is an enterprise-edition item; the static `MCP_API_KEY` is
-an all-scope key for trusted single-tenant use, so prefer minted scoped tokens for least
-privilege.
+a broad key (every read/write/admin scope, not `knowledge:signal` or `hitl:*`) for trusted
+single-tenant use, so prefer minted scoped tokens for least privilege.
 
 ## Honest limits (not yet in the open core)
 

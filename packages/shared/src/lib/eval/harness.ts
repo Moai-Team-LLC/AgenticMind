@@ -9,7 +9,12 @@
  * baseline pass rate.
  */
 
+import type { AnswerPolicy } from "@agenticmind/shared/lib/knowledge/answer-policy"
+import type { Result } from "neverthrow"
+
+import { answerPolicySchema } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import { findPii } from "@agenticmind/shared/lib/knowledge/guard"
+import { err, ok } from "neverthrow"
 
 /** Level-1 code assertions for one case. All optional; only set ones are checked. */
 export type EvalAssertions = {
@@ -56,6 +61,10 @@ export type EvalCase = {
   /** The named failure bucket this case guards against. */
   failureMode: string
   query: string
+  /** Answer policy (KNOWLEDGE_ANSWER_POLICY semantics) the engine runs this case
+   * under — for cases that measure the opt-in refusal path. Absent = no policy, the
+   * default deployment, whose posture is to surface weakness, not refuse. */
+  answerPolicy?: AnswerPolicy
   assertions: EvalAssertions
 }
 
@@ -78,7 +87,9 @@ export type EvalObservation = {
   servedBy?: string
 }
 
-export type AskForEval = (query: string) => Promise<EvalObservation>
+/** Per-case engine options an AskForEval must apply (they are part of the case). */
+export type AskOptionsForEval = { answerPolicy?: AnswerPolicy }
+export type AskForEval = (query: string, opts?: AskOptionsForEval) => Promise<EvalObservation>
 export type JudgeForEval = (question: string, observation: EvalObservation) => Promise<boolean>
 
 export type CaseResult = {
@@ -89,7 +100,34 @@ export type CaseResult = {
   /** Citation precision/recall, present only when the case declared relevantMaterials. */
   precision?: number
   recall?: number
+  /** What the engine answered, on a failed case only — one line, at most
+   * ANSWER_EXCERPT_CHARS — so a brittle assertion can be told from a wrong answer
+   * without re-running the (paid) case. */
+  answerExcerpt?: string
 }
+
+/** Cap on CaseResult.answerExcerpt, in user-perceived characters (grapheme clusters). */
+export const ANSWER_EXCERPT_CHARS = 200
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
+const answerExcerpt = (obs: EvalObservation): string => {
+  if (obs.blocked) {
+    return "(blocked by the input guard)"
+  }
+  const oneLine = obs.answer.replaceAll(/\s+/gu, " ").trim()
+  if (oneLine === "") {
+    return "(empty answer)"
+  }
+  const chars = Array.from(graphemes.segment(oneLine), (g) => g.segment)
+  return chars.length <= ANSWER_EXCERPT_CHARS
+    ? oneLine
+    : `${chars.slice(0, ANSWER_EXCERPT_CHARS - 1).join("")}…`
+}
+
+/** The excerpt field for a case result — present only when the case failed. */
+const failedAnswer = (failures: readonly string[], obs: EvalObservation) =>
+  failures.length > 0 ? { answerExcerpt: answerExcerpt(obs) } : {}
 
 export type EvalReport = {
   total: number
@@ -248,6 +286,7 @@ export const evaluateCase = async (
     passed: failures.length === 0,
     failures,
     ...(metrics !== undefined ? { precision: metrics.precision, recall: metrics.recall } : {}),
+    ...failedAnswer(failures, obs),
   }
 }
 
@@ -259,9 +298,22 @@ export const runEvalSuite = async (
 ): Promise<EvalReport> => {
   const results: CaseResult[] = []
   for (const c of cases) {
+    // Same schema the server parses KNOWLEDGE_ANSWER_POLICY with: a typo must fail the
+    // case here, not run it policy-free and read as an engine failure.
+    const policy =
+      c.answerPolicy === undefined ? undefined : answerPolicySchema.safeParse(c.answerPolicy)
+    if (policy !== undefined && !policy.success) {
+      results.push({
+        id: c.id,
+        failureMode: c.failureMode,
+        passed: false,
+        failures: [`invalid answerPolicy: ${policy.error.message}`],
+      })
+      continue
+    }
     let obs: EvalObservation
     try {
-      obs = await ask(c.query)
+      obs = await ask(c.query, { answerPolicy: policy?.data })
     } catch (error) {
       results.push({
         id: c.id,
@@ -305,9 +357,152 @@ export const runEvalSuite = async (
   }
 }
 
-/** CI gate: true when the run regressed below baseline (minus tolerance). */
+/** Minimum pass rate (0..1) per failure mode, e.g. `{ faithfulness: 0.8 }`. */
+export type ModeFloors = Readonly<Record<string, number>>
+
+export type FloorBreach = {
+  mode: string
+  floor: number
+  passed: number
+  total: number
+  passRate: number
+}
+
+const isRate = (x: unknown): x is number =>
+  typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= 1
+
+/**
+ * Parses BASELINE_PASS_RATE. Unset or blank → 0.8. Anything else must be a rate in
+ * [0, 1]: `Number("80%")` is NaN, and `passRate < NaN` is never true — a gate that
+ * cannot fail.
+ */
+export const parseBaselinePassRate = (raw?: string): Result<number, string> => {
+  if (raw === undefined || raw.trim() === "") {
+    return ok(0.8)
+  }
+  const rate = Number(raw)
+  return isRate(rate)
+    ? ok(rate)
+    : err(`BASELINE_PASS_RATE must be a rate in [0, 1] (e.g. 0.8), got ${JSON.stringify(raw)}`)
+}
+
+/**
+ * Parses BASELINE_MODE_FLOORS — a JSON object of failure mode → minimum pass rate
+ * in [0, 1]. Unset or blank → no floors. Anything that is not exactly that shape,
+ * or names a mode the suite does not have, is an error: a typo must never read as
+ * "no floor".
+ */
+export const parseModeFloors = (
+  raw: string | undefined,
+  knownModes: readonly string[],
+): Result<ModeFloors, string> => {
+  if (raw === undefined || raw.trim() === "") {
+    return ok({})
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return err(`BASELINE_MODE_FLOORS is not JSON: ${JSON.stringify(raw)}`)
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return err(`BASELINE_MODE_FLOORS must be a JSON object of mode → rate, got ${raw}`)
+  }
+  const floors: Record<string, number> = {}
+  for (const [mode, floor] of Object.entries(parsed)) {
+    if (!knownModes.includes(mode)) {
+      return err(
+        `BASELINE_MODE_FLOORS names "${mode}", which no case has (known: ${knownModes.join(", ")})`,
+      )
+    }
+    if (!isRate(floor)) {
+      return err(
+        `BASELINE_MODE_FLOORS["${mode}"] must be a rate in [0, 1], got ${JSON.stringify(floor)}`,
+      )
+    }
+    floors[mode] = floor
+  }
+  return ok(floors)
+}
+
+/**
+ * Parses EVAL_ONLY — a comma-separated list of failure modes to run. Unset or blank
+ * → null (the full suite). A mode no case has is an error: a typo would run zero
+ * cases, and an empty run has a pass rate of 1 — it must never read as a pass.
+ */
+export const parseEvalOnly = (
+  raw: string | undefined,
+  knownModes: readonly string[],
+): Result<readonly string[] | null, string> => {
+  const modes = (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+  if (modes.length === 0) {
+    return ok(null)
+  }
+  const unknown = modes.filter((m) => !knownModes.includes(m))
+  if (unknown.length > 0) {
+    return err(
+      `EVAL_ONLY names ${unknown.map((m) => `"${m}"`).join(", ")}, which no case has (known: ${knownModes.join(", ")})`,
+    )
+  }
+  return ok(modes)
+}
+
+/**
+ * The floors that apply to a run restricted to `selected` modes (EVAL_ONLY), and the
+ * floored modes it leaves out. Restricting a run on purpose is not a lost measurement,
+ * so a floor on a mode the run does not select is skipped (and reported as skipped by
+ * the caller), not counted as a 0/0 breach. `selected` null = the full suite.
+ */
+export const scopeModeFloors = (
+  floors: ModeFloors,
+  selected: readonly string[] | null,
+): { applied: ModeFloors; skipped: string[] } => {
+  if (selected === null) {
+    return { applied: floors, skipped: [] }
+  }
+  const applied: Record<string, number> = {}
+  const skipped: string[] = []
+  for (const [mode, floor] of Object.entries(floors)) {
+    if (selected.includes(mode)) {
+      applied[mode] = floor
+    } else {
+      skipped.push(mode)
+    }
+  }
+  return { applied, skipped }
+}
+
+/**
+ * The failure modes whose pass rate fell under their floor. A floor is a hard
+ * minimum (no tolerance): with 5 cases a mode moves in 20% steps, so a tolerance
+ * would only blur the line. A floored mode with no cases in the run measured
+ * nothing, and nothing measured is not a pass — it is reported as 0/0.
+ */
+export const modeFloorBreaches = (report: EvalReport, floors: ModeFloors): FloorBreach[] => {
+  const breaches: FloorBreach[] = []
+  for (const [mode, floor] of Object.entries(floors)) {
+    const b = report.byFailureMode[mode]
+    if (b === undefined || b.total === 0) {
+      breaches.push({ mode, floor, passed: 0, total: 0, passRate: 0 })
+    } else if (b.passRate < floor) {
+      breaches.push({ mode, floor, passed: b.passed, total: b.total, passRate: b.passRate })
+    }
+  }
+  return breaches
+}
+
+/**
+ * CI gate: true when the run regressed below baseline (minus tolerance), or any
+ * failure mode fell under its floor — so one weak mode cannot hide behind a high
+ * overall pass rate.
+ */
 export const isRegression = (
   report: EvalReport,
   baselinePassRate: number,
   tolerance = 0.02,
-): boolean => report.passRate < baselinePassRate - tolerance
+  floors: ModeFloors = {},
+): boolean =>
+  report.passRate < baselinePassRate - tolerance || modeFloorBreaches(report, floors).length > 0

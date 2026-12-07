@@ -30,7 +30,7 @@ import { join } from "node:path"
 import * as z from "zod"
 
 const cases = JSON.parse(
-  readFileSync(join(import.meta.dir, "..", "eval", "cases.json"), "utf8"),
+  readFileSync(join(import.meta.dirname, "..", "eval", "cases.json"), "utf8"),
 ) as EvalCase[]
 
 const db = createClient(databaseSettings.DATABASE_URL)
@@ -40,7 +40,7 @@ type AblationConfig = { cards: boolean; cache: boolean; contested: boolean; tier
 /** An AskForEval that runs the engine under a given component configuration. */
 const askWith =
   (cfg: AblationConfig): AskForEval =>
-  async (query) => {
+  async (query, opts) => {
     const guard = guardInput(query)
     if (!guard.ok) {
       return { blocked: true, answer: "", citations: [] }
@@ -52,6 +52,7 @@ const askWith =
       cacheEnabled: cfg.cache,
       contestedSources: cfg.contested,
       faithfulnessTierB: cfg.tierB,
+      answerPolicy: opts?.answerPolicy,
     })
     if (res.isErr()) {
       return { blocked: false, answer: "", citations: [] }

@@ -7,13 +7,43 @@ only when you want the capability it buys.
 
 All knobs are environment variables read once at boot.
 
+## Profile
+
+| Env var | Default | What it does |
+| --- | --- | --- |
+| `AGENTICMIND_PROFILE` | `standard` | `standard` keeps today's behaviour. `strict` turns the hardening checks below into refusals: the server and worker print the active profile at boot, and an unknown value (a typo such as `Strict`) refuses to start instead of silently running as `standard`. |
+
+What `strict` changes is listed in the [security model](security-model.md#strict-profile).
+New deployments should start in `strict`; existing ones can switch once the
+checks it adds pass.
+
+## MCP input limits
+
+| Env var | Default | What it does |
+| --- | --- | --- |
+| `MCP_MAX_REQUEST_BODY_BYTES` | `standard`: no limit · `strict`: 2 MiB | Caps the `/mcp` request body. It is read with a byte counter and answered `413` once the cap is crossed — before auth, parsing, schema validation or any model call. 2 MiB leaves room for a 200 000-character `kl_ingest.text` even from clients that escape non-ASCII as `\uXXXX`. |
+| `MCP_MAX_TOOL_INPUT_ELEMENTS` | `standard`: no limit · `strict`: 10 000 | Caps array elements + object keys in one tool call's arguments (MCP SDK `maxToolInputElements`, GHSA-46jr-4wx8-v453). Over the cap the call gets an `isError` result and the schema never runs. |
+
+Both must be positive integers; any other value refuses to start, in both profiles.
+Behind a reverse proxy, set its body limit too.
+
+## Database TLS
+
+| Env var | Default | What it does |
+| --- | --- | --- |
+| `DATABASE_SSL` | `false` | `true` connects over TLS. In `standard` the server certificate is **not** verified unless `DATABASE_SSL_CA` is set (a warning is logged at boot); in `strict` it is always verified. |
+| `DATABASE_SSL_CA` | unset | CA bundle — PEM text or a path to a PEM file — to verify the server certificate against (e.g. your managed Postgres provider's CA). Setting it turns verification on in every profile; an unreadable or non-PEM value refuses to start. |
+
+`sslmode` / `ssl` parameters in `DATABASE_URL` override both (node-postgres behaviour);
+`strict` refuses `sslmode=no-verify` / `ssl=no-verify` and URL TLS parameters next to `DATABASE_SSL=true`.
+
 ## Answer quality & trust
 
 | Env var | Default | What it does |
 | --- | --- | --- |
 | `KNOWLEDGE_FAITHFULNESS_TIER_B` | off | Runs a semantic **entailment** judge over each cited claim (one extra LLM call per `kl_ask_global`). Adds `semanticGroundedness` + `contradictedClaims` to the answer. Tier-A structural groundedness is always computed for free. |
 | `KNOWLEDGE_CONTESTED_SOURCES` | off | Runs a judge that surfaces facts where the retrieved sources **disagree** (one extra LLM call). Adds `contested` (each side tagged with source + date) instead of silently picking a winner. |
-| `KNOWLEDGE_ANSWER_POLICY` | unset | A JSON policy that **enforces** the signals: `minGroundedness`, `minSemanticGroundedness`, `blockOnConflict`, `blockOnNeedsReview`, `reviewOnConflict`, `reviewOnNeedsReview`. `blockOnNeedsReview` is the single hard switch over **all** deterministic hallucination flags (fabricated figure/quote, mis-attributed citation, cited-but-unentailed claim, stale-only sources) — it turns detection into refusal. A blocked answer is replaced by a refusal; the decision (`policy: { action, reasons }`) is attached to the trace. |
+| `KNOWLEDGE_ANSWER_POLICY` | unset | A JSON policy that **enforces** the signals: `minGroundedness`, `minSemanticGroundedness`, `blockOnConflict`, `blockOnNeedsReview`, `reviewOnConflict`, `reviewOnNeedsReview`. `blockOnNeedsReview` is the single hard switch over **all** deterministic hallucination flags (fabricated figure/quote, mis-attributed citation, cited-but-unentailed claim, stale-only sources) — it turns detection into refusal. A blocked answer is replaced by a refusal; the decision (`policy: { action, reasons }`) is attached to the trace. `requireSemanticVerification` (`review` \| `block`) handles a **missing** Tier-B signal (Tier-B off or the judge failed): `review` marks the answer `needs_review`, `block` refuses it — without it, `minSemanticGroundedness` is silently skipped when the signal is absent. `missingGroundedness` (`pass` \| `block`) does the same for Tier-A against `minGroundedness`; `strict` defaults it to `block`. A malformed policy is ignored in `standard` and refuses to start in `strict`. |
 | `KNOWLEDGE_PII_REDACTION` | **on** | Scrubs PII (email/phone/card/SSN/IPv4) from the answer **and** citation snippets before they leave the engine (and before caching). On by default — leaking PII is a defect. Set to `false` only when raw contact info is intended (e.g. an internal directory). |
 | `KNOWLEDGE_MEMORY_PII_REDACTION` | `redact` | Scrubs PII from the stored object of `mem_write` beliefs. `off` keeps it verbatim (a private, single-owner tenant). Independent of `KNOWLEDGE_PII_REDACTION`. |
 
@@ -80,7 +110,7 @@ sources is flagged (`staleSourcesOnly`, status → `needs_review`).
 
 | Env var | Default | What it does |
 | --- | --- | --- |
-| `KNOWLEDGE_ACCEPTANCE_EVALUATOR` | off | A second-stage LLM gate over extracted cards at ingest (accept / reject / merge / human_review). One extra LLM call. |
+| `KNOWLEDGE_ACCEPTANCE_EVALUATOR` | off | A second-stage LLM gate over extracted cards at ingest (accept / reject / merge / human_review). One extra LLM call. In `standard` a card the judge returns no verdict for, and every card when the judge call fails, is admitted as `approved` (fail-open, today's behaviour). In `strict` both stay `candidate` with the reason recorded in `confidence_reason`. |
 | `KNOWLEDGE_DEMOTION_ENABLED` | off | **Anti-entrenchment brake.** The worker sweep demotes a *promoted* resolution card to `deprecated` once its cluster's aggregate feedback score falls to/below a negative floor over enough signals — so a once-popular answer the community later rejects stops surfacing. The card is kept (audit trail intact), not deleted. Off by default; only meaningful once the promoter has run. |
 
 ## Multi-tenant

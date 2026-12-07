@@ -31,6 +31,22 @@ POST http://localhost:3000/mcp
 Authorization: Bearer <MCP_API_KEY>
 ```
 
+### Strict profile (least-privilege database role)
+
+The base stack connects the server as the `postgres` superuser, which row-level
+security does not apply to. For multi-tenant use, add the strict overlay:
+
+```bash
+./gen-secrets.sh            # also writes AGENTICMIND_APP_DB_PASSWORD
+docker compose -f docker-compose.yml -f docker-compose.strict.yml up -d
+```
+
+Migrations still run as the owner; a one-shot `agenticmind-app-role` service
+provisions the `agenticmind_server` LOGIN role (a member of `agenticmind_app`),
+and the server connects as it with `AGENTICMIND_PROFILE=strict` — it refuses to
+start if pointed at a superuser or a `BYPASSRLS` role. See the
+[security model](security-model.md#strict-profile).
+
 ## B. Embed in your own compose
 
 Copy the `agenticmind-*` services plus the `configs:` and `volumes:` blocks from
@@ -41,7 +57,7 @@ own `.env`. Your app's container then reaches the server at
 ## Auth — one shared key, no minting
 
 `MCP_API_KEY` is the simple single-tenant auth: one long random bearer your app
-sends. No `issue-token`, no `AUTH_SECRET`, no DB token row. It grants all scopes.
+sends. No `issue-token`, no `AUTH_SECRET`, no DB token row. It grants `knowledge:read`/`write`/`admin`, `memory:read`/`write`/`admin` and `audit:write` — not `knowledge:signal`, `hitl:request` or `hitl:respond`.
 For least-privilege or multiple distinct clients, set `AUTH_SECRET` instead and
 mint scoped JWTs with `issue-token` (see the README).
 

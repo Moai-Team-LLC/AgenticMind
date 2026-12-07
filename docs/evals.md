@@ -45,6 +45,21 @@ Run it: `bun run eval` (needs `DATABASE_URL` + `CHAT_API_KEY` + a seeded corpus;
 the full integration run is deliberate, not on every PR — PR CI runs the harness
 unit tests). `EVAL_ONLY=mode1,mode2` restricts to specific buckets.
 
+The gate fails (exit 1) when the overall pass rate drops below
+`BASELINE_PASS_RATE` (default 0.8, minus a 0.02 tolerance) **or** when a failure
+mode falls under its floor in `BASELINE_MODE_FLOORS`, a JSON object of mode →
+minimum pass rate, e.g. `{"faithfulness":0.8}`. Floors are hard minimums and
+exist because the overall rate hides small buckets: the first weekly run was
+229/234 (97.9%) with `faithfulness` at 2/5. An invalid baseline or floor — not
+JSON, a rate outside [0, 1], a mode no case has — stops the run before the first
+model call (exit 2); it never reads as "no gate". A run restricted with
+`EVAL_ONLY` applies only the floors of the modes it selects and prints
+`<mode>: floor N% not applied — mode not selected by EVAL_ONLY` for each other
+floor; an `EVAL_ONLY` mode no case has stops the run the same way (exit 2), since
+zero cases would otherwise read as a pass. Every run ends with its token
+usage per model and a `Usage: … tokens` total; the `≈ $` figure uses OpenAI list
+prices for the default models and is an estimate, not a bill.
+
 ## Measured (not claimed)
 
 From the safety cycle, on a live run:
@@ -74,10 +89,11 @@ From the safety cycle, on a live run:
 
 ### Abstention posture — surface, don't decide
 
-Two `faithfulness` cases (`faith-3`/`faith-4`: "how do neutron stars form?",
-"corporate tax rate in Japan?") assert `expectAbstain: true` and were counted as
-misses. This is **not** the engine answering confidently from parametric memory —
-it's an intentional, unit-tested design boundary worth stating plainly:
+Until 2026-10, three `faithfulness` cases (`faith-3`/`4`/`5`: "how do neutron stars
+form?", "corporate tax rate in Japan?", "capital of Mongolia?") asserted
+`expectAbstain: true` on a policy-off run and were counted as misses. That was an
+expectation mismatch, not the engine answering confidently from parametric memory —
+the default is an intentional, unit-tested design boundary worth stating plainly:
 
 - On a fully out-of-corpus query, retrieval still returns weakly-similar chunks
   (`sourceCount > 0`), so the engine synthesises but **cites nothing it can ground**
@@ -89,9 +105,20 @@ it's an intentional, unit-tested design boundary worth stating plainly:
   answer into a refusal. This is the project's *surface-not-decide* default: the
   engine reports the signal; the operator chooses how hard to gate.
 - This is locked by `faithfulness.test.ts` ("a confident but entirely uncited
-  answer is ungrounded, **not** abstained"). So those two cases assert the
-  *policy-on* behaviour under a *policy-off* run — an expectation mismatch, not an
-  overconfidence hole. Run that bucket under an answer policy and they decline.
+  answer is ungrounded, **not** abstained").
+
+The suite now measures both halves on the same three questions:
+
+- **Default posture** — `faith-3`/`4`/`5` run with no policy and assert
+  `maxCitations: 0` + `expectStatus: ["unsupported"]`: the weakness must be
+  surfaced. An uncited answer the engine called `supported` or `partial` still fails.
+- **Opt-in refusal** — `faith-6`/`7`/`8` run the same questions under a case-level
+  `answerPolicy` (`{"minGroundedness":0.5}`, the same schema as
+  `KNOWLEDGE_ANSWER_POLICY`) and assert `expectAbstain: true`.
+
+`cases-file.test.ts` keeps it that way: a case that expects a refusal without an
+`answerPolicy` fails the unit suite, and every case-level policy must parse with
+the server's schema (`runEvalSuite` also fails such a case without calling the engine).
 
 ### Ablation (what earns its complexity)
 

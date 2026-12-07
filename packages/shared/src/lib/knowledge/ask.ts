@@ -40,6 +40,7 @@ import {
 } from "@agenticmind/shared/lib/knowledge/answer-cache-keys"
 import {
   evaluatePolicy,
+  policyReviewStatus,
   POLICY_BLOCK_MESSAGE,
 } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import {
@@ -627,7 +628,11 @@ const applyAnswerPolicy = (answer: Answer, policy: AnswerPolicy | undefined): An
       policy: decision,
     }
   }
-  return { ...answer, policy: decision }
+  return {
+    ...answer,
+    status: policyReviewStatus(policy, decision, answer),
+    policy: decision,
+  }
 }
 
 /**
