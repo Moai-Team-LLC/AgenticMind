@@ -10,6 +10,7 @@ import { createClient, withTenant } from "@agenticmind/shared/database/client"
 import { DEFAULT_TENANT_ID } from "@agenticmind/shared/database/schema/knowledge/_tenant"
 import { resetChatProviderForTests } from "@agenticmind/shared/lib/ai/chat"
 import { resetEmbeddingsProviderForTests } from "@agenticmind/shared/lib/ai/embeddings"
+import { resetLlmUsage } from "@agenticmind/shared/lib/observability/llm-usage"
 import { aiSettings } from "@agenticmind/shared/settings/ai-settings"
 import { databaseSettings } from "@agenticmind/shared/settings/database-settings"
 import { knowledgeFeatureSettings } from "@agenticmind/shared/settings/knowledge-feature-settings"
@@ -372,6 +373,8 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
     }
     resetEmbeddingsProviderForTests()
     resetChatProviderForTests()
+    // The fake-chat calls above went into the per-process usage totals; leave them empty.
+    resetLlmUsage()
     globalThis.__agenticmindDb = savedDb
     await (rtDb as unknown as { $client: Pool }).$client.end()
     await rtHelper.dropRtRole(admin, ROLE)

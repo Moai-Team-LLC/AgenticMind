@@ -1,7 +1,7 @@
 // oxlint-disable import/no-unassigned-import
 import "./_test-env"
 import { llmUsageSnapshot, resetLlmUsage } from "@agenticmind/shared/lib/observability/llm-usage"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as z from "zod"
 
 import { completeKnowledge, completeKnowledgeJson } from "./llm"
@@ -16,6 +16,12 @@ vi.mock("ai", () => {
         : { output: { ok: true }, usage: { inputTokens: 20, outputTokens: 2, totalTokens: 22 } },
     Output: { object: (o: unknown) => o },
   }
+})
+
+// The totals are per process, and `bun test` runs every file in one process:
+// start from zero, not from what an earlier file's model calls left behind.
+beforeEach(() => {
+  resetLlmUsage()
 })
 
 afterEach(() => {
