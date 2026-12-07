@@ -40,7 +40,15 @@ export const rawCardSchema = z.object({
   confidence: z.number().nullish(),
 })
 
-export const rawExtractionSchema = z.object({ cards: z.array(rawCardSchema) })
+/**
+ * What the model call itself is validated against: an object with a `cards` array,
+ * items unchecked. Each item is checked against rawCardSchema in validateExtraction,
+ * so a card that misses a field (seen in production: no subject_type/subject_value)
+ * drops that one card. Validating every card here made one malformed card fail the
+ * whole call, and with it every card of the material, after the retries had re-asked
+ * at temperature 0 for the same answer.
+ */
+export const rawExtractionSchema = z.object({ cards: z.array(z.unknown()) })
 
 export type RawCard = z.infer<typeof rawCardSchema>
 
@@ -99,6 +107,8 @@ ${predLines}
 
 Rules:
 - Only emit cards whose evidence is actually in the Document. No outside knowledge.
+- Every card sets subject_type and subject_value, whatever its kind (for kind=qa,
+  the entity the question is about).
 - For kind=fact, predicate AND value MUST be set, AND the predicate must
   accept the chosen subject_type (see allowed types above).
 - For kind=metric, the value must include a number with units, e.g. "7%"
@@ -194,11 +204,19 @@ export const validateRawCard = (rc: RawCard): CardInput | null => {
   return base
 }
 
-/** Parses + validates a model extraction response into persist-ready cards. */
-export const validateExtraction = (raw: { cards: RawCard[] }): CardInput[] => {
+/**
+ * Validates a model extraction response into persist-ready cards, one card at a time:
+ * an item that does not match rawCardSchema, or fails the ontology and kind rules, is
+ * dropped and the rest are kept.
+ */
+export const validateExtraction = (raw: { cards: readonly unknown[] }): CardInput[] => {
   const out: CardInput[] = []
-  for (const rc of raw.cards) {
-    const card = validateRawCard(rc)
+  for (const item of raw.cards) {
+    const parsed = rawCardSchema.safeParse(item)
+    if (!parsed.success) {
+      continue
+    }
+    const card = validateRawCard(parsed.data)
     if (card !== null) {
       out.push(card)
     }
