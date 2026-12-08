@@ -307,10 +307,8 @@ describe.skipIf(DB_URL === "")("worker sweeps per tenant (live database)", () =>
   })
 
   it("ingestion serves every tenant that holds or held a token, with WORKER_TENANTS unset", async () => {
-    const allow = parseWorkerTenants(undefined)
-    if (!allow.ok) {
-      throw new Error(allow.reason)
-    }
+    // What an unset WORKER_TENANTS parses to (see "unset means the default tenant only").
+    const allow = { tenants: [DEFAULT_TENANT_ID] }
     const D = randomUUID()
     const served = await resolveIngestionTenants(rtDb, allow.tenants, D.toUpperCase())
     expect(served, `served: ${served.join(", ")}`).toEqual(
@@ -325,10 +323,8 @@ describe.skipIf(DB_URL === "")("worker sweeps per tenant (live database)", () =>
   })
 
   it("a source revision of a tenant outside WORKER_TENANTS is indexed by the default worker", async () => {
-    const allow = parseWorkerTenants(undefined)
-    if (!allow.ok) {
-      throw new Error(allow.reason)
-    }
+    // What an unset WORKER_TENANTS parses to (see "unset means the default tenant only").
+    const allow = { tenants: [DEFAULT_TENANT_ID] }
     const unit = Array.from({ length: EMBEDDING_DIMENSIONS }, (_v, i) => (i === 0 ? 1 : 0))
     const embed = (texts: string[]) => okAsync(texts.map(() => unit))
     const up = await withTenant(rtDb, B, async (tx) =>

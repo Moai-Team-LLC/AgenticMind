@@ -307,23 +307,18 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
       const vectors = texts.map(() => unit)
       return okAsync(vectors).andThen((v) =>
         ResultAsync.fromSafePromise(
-          inTenant(async (tx) => klForget(deps(tx), { id: v1.sourceId })).then(() => {
+          (async () => {
+            await inTenant(async (tx) => klForget(deps(tx), { id: v1.sourceId }))
             retracted = true
             return v
-          }),
+          })(),
         ),
       )
     }
-    const warn = console.warn
-    console.warn = () => undefined
-    try {
-      await runIngestionTick(
-        { db, workerId: `test-${randomUUID()}`, tenants: [TENANT], embed: embedThenRetract },
-        50,
-      )
-    } finally {
-      console.warn = warn
-    }
+    await runIngestionTick(
+      { db, workerId: `test-${randomUUID()}`, tenants: [TENANT], embed: embedThenRetract },
+      50,
+    )
     expect(retracted).toBe(true)
     expect(await leftOf(v1.sourceId, [v1.materialId ?? ""])).toEqual({
       revisions: 0,
@@ -408,12 +403,14 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
       await indexed(id, "second draft")
       const [old, current] = await materialsOf(v1.sourceId ?? "")
       const read = async (materialId: string) =>
-        inTenant(async (tx) =>
-          klGetMaterial(deps(tx, ACTOR, WRITE), { id: materialId }).then(
-            (m) => `found ${m.id}`,
-            (error: unknown) => String(error),
-          ),
-        )
+        inTenant(async (tx) => {
+          try {
+            const m = await klGetMaterial(deps(tx, ACTOR, WRITE), { id: materialId })
+            return `found ${m.id}`
+          } catch (error) {
+            return String(error)
+          }
+        })
       const missing = await read(randomUUID())
       expect(missing).toBe("Error: kl_get_material: not found")
       // A superseded revision stays readable: history mode cites it.
