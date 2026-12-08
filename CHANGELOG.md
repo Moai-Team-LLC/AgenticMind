@@ -25,7 +25,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   default tenant; empty or malformed refuses to start) is intersected with the
   tenants holding active tokens; each sweep runs inside that tenant and logs
   `sweep tenant=… kind=… scanned=…`. Assurance drift runs for the default tenant
-  only. The knowledge-feedback lock is transaction-scoped.
+  only. The knowledge-feedback lock is transaction-scoped. Ingestion jobs are
+  not sweeps: the runner serves every tenant that can have queued one — the
+  allow-list, every tenant that holds or held a token, and `MCP_API_KEY_TENANT`
+  — each claim and step inside the job's tenant, so a tenant outside the
+  allow-list no longer has its accepted revisions and cards wait forever.
 - **Rate limits per tenant.** One principal holding tokens in two tenants no
   longer collides on a single rate-limit row (which failed the RLS check and
   aborted `kl_ingest`, `kl_ask_global` and `mem_write` in the second tenant).
@@ -33,6 +37,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tenant_id` yet, so the boot role guard lists it as a global table and the
   `hitl_request`, `hitl_respond` and `hitl_get` tools refuse every other tenant
   (`<tool>: human-in-the-loop is available only in the default tenant`).
+- **Ingestion jobs under forced row-level security.** Migration 0018 enabled
+  the policy on `ingestion_jobs` without FORCE, so the owner role read every
+  tenant's jobs, payload text included; 0023 forces it (catalog only). The RLS
+  coverage test now requires FORCE on every table with `tenant_id`; `skills`
+  and `skill_versions` (since 0014) are listed as the known gaps.
 
 ### Added
 
@@ -41,6 +50,162 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `apps/server/scripts/mint-token.ts` (`--tenant` and `--out` required; the
   token goes only into a new 0600 file) and `revoke-token.ts --jti`.
 - `KNOWLEDGE_MEMORY_PII_REDACTION=redact|off` for `mem_write` (default redact).
+- **Contract 1.12.0 = 1.11.0 (idempotent ingest) + sources.** Both lines of work
+  named their contract 1.11.0; the merged surface is 1.12.0. `kl_ingest` keeps
+  `idempotencyKey` and `cards` next to `source` and `async`; `source` together
+  with `idempotencyKey` is refused (two idempotency mechanisms on one call), and
+  `cards: false` applies to the `source` path too. `status` in the `kl_ingest`
+  result stays the material's status, as in 1.11.0; the background job's status
+  is the new `ingestionStatus`.
+
+- **Retrieval modes and knowledge types.** `kl_search` and `kl_ask_global`
+  take `mode` — `current` (canonical knowledge only, active lifecycle: a
+  question about the rule in force does not get an interview's hypothesis or a
+  model's summary), `research` (every type, labelled), `history` (also
+  superseded revisions) — plus `sourceTypes` and `period` (on a revision's
+  event time, else capture time). The narrowing lives in the one retrieval
+  predicate, so it holds for passages and cards alike. Graph relations record
+  no material they came from, so a scoped `kl_ask_global` is answered without
+  graph context, and an unscoped one is offered only paths whose every entity
+  a current, visible material mentions. A material without a source takes
+  `occurredAt` and `knowledgeType` from its `kl_ingest` (migration 0024; a
+  repeated key fills one still unset and never rewrites it); without them it
+  stays canonical and dated by its ingest. Omitted, retrieval is as before.
+  Citations label a card drawn from evidence without a verbatim span as
+  `inference`; the synthesis prompt says what a non-canonical source stands
+  for. A scoped call bypasses the answer cache, which does not key on the
+  scope yet. An unscoped call is served from the cache only while every
+  material it cites passes the same predicate: a superseded revision, an
+  unavailable or a retracted source stops it at once, not when the TTL runs
+  out. Every field of contract 1.12.0 is now served.
+
+- **Cards from the whole document.** Card extraction no longer reads only
+  the first 16 000 characters: the text is cut into line-aligned windows
+  (14 000 characters, 1 000 shared with the next), every window is extracted,
+  spans are moved to whole-text offsets, and a card found in two windows is
+  kept once (highest confidence; at most 300 per document). The job records
+  coverage (`processedChars`, `totalChars`, `windows`, `failedWindows`). A
+  window that still fails after the model call's own retries does not repeat
+  the card step: the other windows' cards are kept at once (synchronous ingests
+  too) and the job ends `ready` with `error.code: "cards_partial"` naming how
+  many parts are missing. Only a card step where no window could be read is
+  retried.
+- **Strict structured output for extraction.** `CHAT_STRUCTURED_OUTPUTS`
+  (`true` / `false`; unset: on in `strict`, off in `standard`) sends the JSON
+  schema to the OpenAI-compatible endpoint as a strict structured-output
+  constraint. Without it the endpoint was asked for "JSON" only, and an
+  answer off the schema was retried and then lost.
+
+- **Dialogue passages along utterances; citations name the utterance.** A
+  dialogue revision is cut into passages at utterance boundaries (consecutive
+  "speaker: text" lines up to the passage size, the last utterance repeated at
+  the start of the next passage when it fits there with the following one, so
+  no passage only repeats the previous one's end; an overlong utterance is
+  split on its own). Each passage
+  stores the utterances it covers, their time span and the speaker when it has
+  only one (migration 0022: nullable columns on `chunks`; times are bigint
+  milliseconds, so a recorder's wall-clock epoch fits), and search hits and
+  citations now fill `segmentRange`, `speaker`, `startMs`, `endMs`. Text
+  passages are unchanged.
+
+- **`kl_read_source`: read back any cited revision.** The current revision of
+  a source, or the exact revision an old citation names while it is stored,
+  whole or in pages — by character offset for text, by segment range for a
+  dialogue (speaker, speaker id, timecodes) — capped by `maxChars` (default
+  20 000, at most 100 000). The answer carries the revision's content hash
+  (re-hashing what was read reproduces it), provenance and known limits. A
+  retracted, unavailable, unknown or other tenant's source all answer
+  `{ found: false }`. All contract 1.12.0 tools are now served.
+- **Strict refuses to start without a blob store.** With
+  `AGENTICMIND_PROFILE=strict` and no `S3_BUCKET`, the server stops at boot
+  (`strict: no blob store …`) instead of silently dropping ingested originals.
+  The standard profile is unchanged.
+
+- **Answers see where a source's content comes from.** The synthesis prompt
+  shows each source revision's origin next to its title — repository, path,
+  commit, environment, date and known limits — and, only when some source
+  states one, tells the model to rest a claim about a running system on the
+  environment and commit it names (or say the deployment is not confirmed) and
+  to respect stated limits. A prompt over materials without a source is
+  byte-identical to before.
+
+- **Retracting a source, and hiding an unavailable one.** `kl_forget` retracts
+  a source by its UUID or by `sourceType` (+ `connectionId`) with its external
+  ID as `id`, with a `reason`: the tombstone is set and the source leaves every
+  retrieval path in the same transaction (the shared predicate), the corpus
+  revision moves, and — in the same transaction, under the source's row lock —
+  its revisions, their materials (passages, cards, graph mentions, jobs),
+  cached answers that cited them and graph entities nothing mentions any more
+  are erased and the source's title and URL scrubbed. Erasure needs no worker,
+  and a delivery that committed while the retraction waited for the lock is
+  erased with the rest. A later delivery of the same source answers
+  `retracted`; an admin's `allowResurrect` brings it back as a new revision,
+  even with the same text. A plain material is forgotten as before; a material that
+  belongs to a source revision is refused — retract the source.
+  `kl_set_source_availability` keeps a source whose content left the provider
+  but leaves it out of answers (owner or `knowledge:admin`; anything else
+  `not_found`); a new current revision makes it available again. While a
+  source is unavailable or retracted, `kl_get_material` answers its materials
+  as not found, like `kl_read_source` and search. Every change
+  is recorded in `source_events` (migration 0021) with actor and reason.
+
+- **Only a source's current revision answers.** Every retrieval path over
+  passages and cards — vector, BM25 and structured, counts included — applies
+  one predicate (`retrievable.ts`): a revision that is superseded or still
+  indexing never mixes into results. `kl_upsert_source` honours
+  `expectedRevisionId` (`conflict` unless it names the current revision; `null`
+  expects none; nothing is stored on a conflict). A per-tenant corpus revision
+  (migration 0020, `knowledge_corpus`) increases with each switch, atomically,
+  and `kl_ask_global` reports it as `corpusRevision`. Search hits and citations
+  now carry their source fields (`sourceId`, `revisionId`, `isCurrent`,
+  `knowledgeType`, `occurredAt`, `sourceUrl`, `provenance`, `warnings`; the
+  segment fields stay null until segment-aware passages land).
+
+- **Sources and revisions: `kl_upsert_source`.** A source is identified by
+  `(connectionId, sourceType, externalId)` within the tenant (migration 0019:
+  `knowledge_sources`, `source_revisions`, both under forced RLS). A delivery is
+  `unchanged` when its normalized content (server-computed sha256 — NFC, LF,
+  no trailing spaces) equals the current revision or one still indexing, `stale`
+  when its `externalVersion` is older than one received, otherwise `accepted`
+  as a new revision with its own material and background job. The source points
+  at a new revision only once its passages are searchable, and only forward; a
+  revision that finishes late ends `superseded`. Dialogue segments are stored
+  and indexed as "speaker: text" lines. The creator owns a source; another
+  writer needs `knowledge:admin`. Only `workspace` visibility is accepted.
+  `kl_ingest` with `source` runs the same path. `expectedRevisionId` and
+  `allowResurrect` are still refused as not yet supported.
+
+- **Background indexing; `kl_ingest` never answers empty.** `kl_ingest` with
+  `async: false` stays inside the request's time cap: a step that would run
+  past 40 s — typically card extraction of a long text, up to 90 s — is handed
+  to a durable job in Postgres (`ingestion_jobs`, migration 0018) and the
+  result says `ingestionStatus: "text_ready"` with a `jobId`. Without `async`
+  the call runs inline, as in 1.11, and answers with every card.
+  `async: true` returns at once; a repeated identical async delivery answers
+  the same job. The worker runs jobs with a lease and heartbeat
+  (a crashed worker's job is resumed elsewhere), model calls outside
+  transactions, each stage under the job's tenant, retries with backoff up to 5
+  attempts and a safe error description. A Postgres data exception (content
+  the schema cannot hold) fails the job at once as `invalid_content` instead of
+  after five attempts. `kl_get_ingestion_status` reads a job
+  (its creator, or `knowledge:admin`). Without the worker, async ingests stay
+  queued. A short ingest is unchanged: `ingestionStatus: "ready"`, `jobId: null`,
+  and `status` is still the material's status (`embedded`). A repeated
+  `idempotencyKey` of a material indexed without a job reports `ready` only
+  when that material is embedded, `failed` otherwise.
+
+- **MCP contract 1.12.0: sources and revisions.** The contract now
+  declares `kl_upsert_source`, `kl_get_ingestion_status`, `kl_read_source` and
+  `kl_set_source_availability`, plus optional `mode` / `sourceTypes` / `period` on
+  `kl_search` and `kl_ask_global`, `source` / `async` / `occurredAt` /
+  `knowledgeType` on `kl_ingest` and
+  `sourceType` / `connectionId` / `reason` on `kl_forget` — semantics in
+  CONTRACT.md, full input and output shapes frozen as a JSON Schema snapshot.
+  Additive: no new field has a default, so 1.11 calls behave as before. The
+  pending-field mechanism stays for future contract items: a tool or field not
+  served yet is not listed / refused by name, and a release cannot ship with any
+  pending.
+
 - **The eval gate reports what a run cost.** Token usage is now also totalled
   per process and per model, fed from the same point as the per-call usage span;
   `bun run eval` (and the weekly eval-gate log and job summary) ends with one
@@ -52,6 +217,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the first live run passed at 229/234 with faithfulness at 2/5. An invalid floor
   or `BASELINE_PASS_RATE` (e.g. `80%`, which used to mean "never fail") stops the
   run before any model call.
+
+### Changed
+
+- **Migrations bound their lock waits.** Every migration from 0018 on starts
+  with `SET LOCAL lock_timeout = '5s'`: an upgrade that meets an open ingest on
+  `materials` or a search on `chunks` fails with `55P03` and rolls back instead
+  of queueing every write behind it; the deploy is rerun (docs/DEPLOY.md,
+  "Upgrading a running stack"). A test keeps the rule for later migrations.
+- **Strict MCP element cap 10 000 → 40 000.** A `kl_upsert_source` dialogue
+  with the maximum 5 000 utterances is ~30 000 elements; a test sends the
+  largest legitimate call through the real handler at the strict default.
+  `MCP_MAX_TOOL_INPUT_ELEMENTS` still overrides it.
+- **Background ingestion jobs run per tenant.** The worker claims jobs inside
+  each allowed tenant (`WORKER_TENANTS` ∩ tenants with an active token, the
+  default tenant always when allowed) and runs every step of a job — claim,
+  heartbeat, stage, retry, failure — under the job's tenant, so it works under
+  the multi-tenant runtime login (no table owner, empty default tenant). Its log
+  lines carry the error class and SQLSTATE, never the driver message.
 
 ### Fixed
 

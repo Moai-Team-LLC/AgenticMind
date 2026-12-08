@@ -11,6 +11,12 @@
  * always swept: a single-tenant install may run on a static key alone and have
  * no token rows at all.
  *
+ * Ingestion jobs are not sweeps. Each one is work a tenant's own credential
+ * asked for and the server accepted (indexing a source revision, the cards of a
+ * long text), so the runner serves every tenant that can have queued it — see
+ * resolveIngestionTenants — not only the allow-list. Each claim and each step
+ * still runs inside the job's tenant.
+ *
  * This module imports nothing through the app alias, so its tests also run
  * under the plain vitest job.
  */
@@ -76,6 +82,33 @@ export const resolveSweepTenants = async (
   )
   const active = new Set((res.rows as { tenant: string }[]).map((r) => r.tenant.toLowerCase()))
   return allow.filter((t) => active.has(t) || t === DEFAULT_TENANT_ID)
+}
+
+/**
+ * The tenants whose ingestion jobs the runner claims: the allow-list, every
+ * tenant that holds or ever held an MCP token (a revoked token's tenant may
+ * still have jobs it queued), and the static key's tenant (MCP_API_KEY_TENANT,
+ * which has no token row). A tenant the worker does not serve would see its
+ * accepted work never run: a source revision never indexed, a long text's
+ * cards never built. Reads only the global token registry, so it needs no
+ * tenant and no bypass of row-level security.
+ */
+export const resolveIngestionTenants = async (
+  db: Transaction,
+  allow: readonly string[],
+  staticKeyTenant?: string,
+): Promise<string[]> => {
+  const res = await db.execute(
+    sql`select distinct tenant_id::text as tenant from mcp_tokens where tenant_id is not null`,
+  )
+  const out = new Set(allow.map((t) => t.toLowerCase()))
+  for (const row of res.rows as { tenant: string }[]) {
+    out.add(row.tenant.toLowerCase())
+  }
+  if (staticKeyTenant !== undefined && UUID.test(staticKeyTenant.toLowerCase())) {
+    out.add(staticKeyTenant.toLowerCase())
+  }
+  return [...out]
 }
 
 export type LockOutcome<T> = { ran: true; value: T } | { ran: false }

@@ -31,6 +31,16 @@ POST http://localhost:3000/mcp
 Authorization: Bearer <MCP_API_KEY>
 ```
 
+### Upgrading a running stack
+
+`agenticmind-migrate` runs while the previous server and worker still serve.
+Migrations from 0018 on set `lock_timeout = '5s'`: if an open ingest holds a
+table they need, the run fails with `lock_not_available` (SQLSTATE 55P03),
+rolls back completely, and the new server and worker, which wait for a
+successful migration (`service_completed_successfully`), are not started. Run
+`docker compose up -d` again; pausing the clients that write (scheduled syncs)
+before the upgrade avoids the retry.
+
 ### Strict profile (least-privilege database role)
 
 The base stack connects the server as the `postgres` superuser, which row-level

@@ -11,7 +11,7 @@ import type { Lifecycle } from "@agenticmind/shared/lib/knowledge/source-trust"
 
 import { mapDatabaseError } from "@agenticmind/shared/database/database-error"
 import { materials } from "@agenticmind/shared/database/schema"
-import { and, desc, eq, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
 import { okAsync, ResultAsync } from "neverthrow"
 
 export type CreateMaterialInput = {
@@ -214,6 +214,55 @@ export const mergeMaterialMetadata = (props: {
  * the caller's transaction, so row-level security limits it to one tenant.
  * There is no index on the key: a sequential scan of one tenant's materials.
  */
+/**
+ * Sets when a sourceless material's event happened and what it stands for, each
+ * only where it is still unset: a repeated delivery fills a gap, never rewrites.
+ */
+export const fillMaterialDescriptors = (props: {
+  tx: Transaction
+  id: string
+  occurredAt?: string
+  knowledgeType?: string
+}) =>
+  ResultAsync.fromPromise(
+    props.tx
+      .update(materials)
+      .set({
+        ...(props.occurredAt === undefined
+          ? {}
+          : {
+              occurredAt: sql`coalesce(${materials.occurredAt}, ${props.occurredAt}::timestamptz)`,
+            }),
+        ...(props.knowledgeType === undefined
+          ? {}
+          : { knowledgeType: sql`coalesce(${materials.knowledgeType}, ${props.knowledgeType})` }),
+        updatedAt: sql`now()`,
+      })
+      .where(eq(materials.id, props.id)),
+    mapDatabaseError,
+  )
+
+/** occurredAt / knowledgeType of the given materials that have either set. */
+export const materialDescriptors = (props: { tx: Transaction; materialIds: readonly string[] }) =>
+  props.materialIds.length === 0
+    ? okAsync([])
+    : ResultAsync.fromPromise(
+        props.tx
+          .select({
+            id: materials.id,
+            occurredAt: materials.occurredAt,
+            knowledgeType: materials.knowledgeType,
+          })
+          .from(materials)
+          .where(
+            and(
+              inArray(materials.id, [...props.materialIds]),
+              or(isNotNull(materials.occurredAt), isNotNull(materials.knowledgeType)),
+            ),
+          ),
+        mapDatabaseError,
+      )
+
 export const findMaterialsByIdempotencyKey = (props: { tx: Transaction; key: string }) =>
   ResultAsync.fromPromise(
     props.tx
