@@ -286,8 +286,10 @@ const runStage = async (
   if (stage === "cards") {
     const body = sanitizeForText(payload.text).trim()
     const totalChars = Array.from(body).length
-    // The last attempt keeps what the other windows found; earlier ones retry.
-    const lastAttempt = job.attempts >= job.maxAttempts
+    // Each model call already retries transient errors (p-retry in llm.ts), so a
+    // window that still fails will fail again (a guard refusal, an unreadable
+    // answer): keep what the other windows found and say what is missing
+    // (cards_partial). Only an attempt where no window succeeded is retried.
     const computed = await computeCardItems({
       material,
       body,
@@ -295,7 +297,7 @@ const runStage = async (
       acceptanceEvaluator: payload.acceptanceEvaluator,
       extract: deps.extractCards,
       embed: deps.embed,
-      acceptPartial: lastAttempt,
+      acceptPartial: true,
     })
     if (!computed.ok) {
       throw new StageError("cards_failed", true, computed.reason)

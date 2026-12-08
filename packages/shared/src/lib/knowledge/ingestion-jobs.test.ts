@@ -342,6 +342,47 @@ describe.skipIf(DB_URL === "")("background ingestion (real Postgres)", () => {
     expect((await count("chunks", out.materialId)).n).toBe(0)
   })
 
+  it("a part of the text the extractor always refuses costs one pass; the rest keeps its cards", async () => {
+    let calls = 0
+    // Two windows (> 14 000 chars); the second holds what a guard refuses every time.
+    const line = "We talked about the export step and the setup timeline today.\n"
+    const text = `${line.repeat(240)}BLOCKED-BY-GUARD\n${line.repeat(40)}`
+    const refusing = (p: { body: string }): ResultAsync<(typeof card)[], CardsExtractError> => {
+      calls += 1
+      return p.body.includes("BLOCKED-BY-GUARD")
+        ? errAsync({ type: "llm_error", message: "guard refused" })
+        : okAsync([card])
+    }
+    // Within the request's time cap: the healthy window's card is in the answer.
+    const sync = (
+      await ingest({ text, cardsEnabled: true, budgetMs: 10_000, extractCards: refusing })
+    )._unsafeUnwrap()
+    track(sync.materialId)
+    expect({
+      calls,
+      cardCount: sync.cardCount,
+      ingestionStatus: sync.ingestionStatus,
+      jobId: sync.jobId,
+    }).toEqual({ calls: 2, cardCount: 1, ingestionStatus: "ready", jobId: null })
+
+    // In the background: one attempt that keeps the card and says what is missing.
+    calls = 0
+    const queued = (await ingest({ text, cardsEnabled: true, async: true }))._unsafeUnwrap()
+    track(queued.materialId)
+    for (let tick = 0; tick < 5; tick += 1) {
+      await makeDue(queued.jobId ?? "")
+      await runIngestionTick(runner({ extractCards: refusing }), 50)
+    }
+    const j = await job(queued.jobId ?? "")
+    expect({ calls, status: j.status, attempts: j.attempts, code: j.error_code }).toEqual({
+      calls: 2,
+      status: "ready",
+      attempts: 1,
+      code: "cards_partial",
+    })
+    expect((await count("knowledge_cards", queued.materialId)).n).toBe(1)
+  })
+
   it("a card failure after the passages exist keeps them searchable and says so", async () => {
     const out = (await ingest({ async: true, cardsEnabled: true }))._unsafeUnwrap()
     track(out.materialId)

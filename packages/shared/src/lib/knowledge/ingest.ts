@@ -417,6 +417,9 @@ const ingestWithBudget = async (
         extract: props.extractCards,
         embed: props.embed,
         abortSignal: abort.signal,
+        // A window that fails after the model call's own retries fails again in
+        // the job; keep the others' cards, as the inline path does.
+        acceptPartial: true,
       }),
       deadlineAt,
       () => {
