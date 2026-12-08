@@ -3,11 +3,23 @@
  * the Tier-4 compounding sweep, scheduled daily via a Postgres advisory lock
  * (see jobs/knowledge-feedback/worker.ts). Durable scheduling lives in Postgres
  * itself — there is no separate queue or message broker to run.
+ *
+ * Sweeps touch only the tenants in WORKER_TENANTS (default: the default tenant).
  */
 
+import { enforceDbRoleGuard, ROLE_GUARD_EXIT_CODE } from "@agenticmind/shared/database/role-guard"
 import { resolveActiveProfile } from "@agenticmind/shared/lib/profile"
 
+import { parseWorkerTenants, workerTenantsLine } from "@/lib/tenants"
 import { initTracing } from "@/tracing"
+
+// The allow-list is configuration of this app, read at its composition root.
+// oxlint-disable-next-line node/no-process-env
+const tenants = parseWorkerTenants(process.env.WORKER_TENANTS)
+if (!tenants.ok) {
+  console.error(`refusing to start: ${tenants.reason}`)
+  process.exit(ROLE_GUARD_EXIT_CODE)
+}
 
 // Register the OTLP trace exporter before scheduling, if configured (no-op otherwise).
 initTracing()
@@ -19,6 +31,12 @@ if (profile.isErr()) {
   process.exit(1)
 }
 console.log(`[WORKER] profile: ${profile.value}`)
+
+// Multi-tenant boot guard (AGENTICMIND_REQUIRE_RLS=1): exits 78 unless
+// row-level security provably holds for this login.
+await enforceDbRoleGuard("worker")
+
+console.log(workerTenantsLine(tenants.tenants))
 
 // The job modules open the database pool when they load (lib/database.ts), and
 // the pool refuses unverified TLS in strict. Load them only after the profile
@@ -46,8 +64,8 @@ const [
   { startHitlResumeScheduler },
 ] = jobs
 
-const scheduler = startKnowledgeFeedbackScheduler()
-const driftScheduler = startAssuranceDriftScheduler()
+const scheduler = startKnowledgeFeedbackScheduler(tenants.tenants)
+const driftScheduler = startAssuranceDriftScheduler(tenants.tenants)
 const hitlExpiryScheduler = startHitlExpiryScheduler()
 const hitlResumeScheduler = startHitlResumeScheduler()
 

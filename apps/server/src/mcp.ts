@@ -43,6 +43,8 @@ import {
   memWriteInput,
   klIngest,
   klIngestInput,
+  klMaterialByKey,
+  klMaterialByKeyInput,
   klCompileSkill,
   klCompileSkillInput,
   klForget,
@@ -130,21 +132,43 @@ const toolDeps = (extra?: ToolExtra): McpToolDeps => {
     answerPolicy: answerPolicy(),
     acceptanceEvaluator: flags.acceptanceEvaluatorEnabled,
     piiRedaction: flags.piiRedactionEnabled,
+    memoryPiiRedaction: knowledgeFeatureSettings.KNOWLEDGE_MEMORY_PII_REDACTION !== "off",
   }
 }
 
 /**
  * Runs a tool inside the caller's tenant context: opens a transaction with the
  * `app.current_tenant` GUC set from the verified token, so row-level security
- * scopes every query (and the answer cache) to that tenant. Single-tenant tokens
- * carry the default tenant, so this is uniform and safe for both modes.
+ * scopes every query (and the answer cache) to that tenant. A credential without
+ * a tenant is refused: there is no fallback to the default tenant, which would
+ * silently widen a misconfigured caller into someone else's data.
  */
 const runTenantScoped = async <T>(
   extra: ToolExtra,
   run: (deps: McpToolDeps) => Promise<T>,
 ): Promise<T> => {
-  const tenantId = extra.authInfo?.extra?.tenantId ?? DEFAULT_TENANT_ID
+  const tenantId = extra.authInfo?.extra?.tenantId
+  if (tenantId === undefined || tenantId.trim() === "") {
+    throw new Error("unauthorized: token has no tenant")
+  }
   return withTenant(getDb(), tenantId, async (tx) => run({ ...toolDeps(extra), tx }))
+}
+
+/**
+ * The hitl_* tools run only in the default tenant. hitl_requests has no
+ * tenant_id yet (it is in the boot guard's GLOBAL_TABLES), so a request from any
+ * other tenant would land where every tenant's hitl_respond could answer it.
+ */
+const runHitlScoped = async <T>(
+  name: string,
+  extra: ToolExtra,
+  run: (deps: McpToolDeps) => Promise<T>,
+): Promise<T> => {
+  const tenantId = extra.authInfo?.extra?.tenantId?.trim() ?? ""
+  if (tenantId !== "" && tenantId !== DEFAULT_TENANT_ID) {
+    throw new Error(`${name}: human-in-the-loop is available only in the default tenant`)
+  }
+  return runTenantScoped(extra, run)
 }
 
 /**
@@ -244,7 +268,9 @@ const buildHandler = (limits: McpLimits) =>
         hitlRequestInput,
         async (args, extra) => {
           try {
-            return jsonContent(await runTenantScoped(extra, async (d) => hitlRequest(d, args)))
+            return jsonContent(
+              await runHitlScoped("hitl_request", extra, async (d) => hitlRequest(d, args)),
+            )
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "hitl_request failed")
           }
@@ -259,7 +285,9 @@ const buildHandler = (limits: McpLimits) =>
         hitlRespondInput,
         async (args, extra) => {
           try {
-            return jsonContent(await runTenantScoped(extra, async (d) => hitlRespond(d, args)))
+            return jsonContent(
+              await runHitlScoped("hitl_respond", extra, async (d) => hitlRespond(d, args)),
+            )
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "hitl_respond failed")
           }
@@ -274,7 +302,9 @@ const buildHandler = (limits: McpLimits) =>
         hitlGetInput,
         async (args, extra) => {
           try {
-            return jsonContent(await runTenantScoped(extra, async (d) => hitlGet(d, args)))
+            return jsonContent(
+              await runHitlScoped("hitl_get", extra, async (d) => hitlGet(d, args)),
+            )
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "hitl_get failed")
           }
@@ -330,13 +360,30 @@ const buildHandler = (limits: McpLimits) =>
         server,
         "kl_ingest",
         "Ingest knowledge",
-        "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Optional `lifecycle` (active | deprecated | superseded | archived) and `trustTier` tag the source's trust so retrieval prefers current, higher-trust material. Later kl_ask_global / kl_search can cite it.",
+        "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Optional `lifecycle` (active | deprecated | superseded | archived) and `trustTier` tag the source's trust so retrieval prefers current, higher-trust material. Optional `idempotencyKey` makes retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Later kl_ask_global / kl_search can cite it.",
         klIngestInput,
         async (args, extra) => {
           try {
             return jsonContent(await runTenantScoped(extra, async (d) => klIngest(d, args)))
           } catch (error) {
             return errorContent(error instanceof Error ? error.message : "kl_ingest failed")
+          }
+        },
+      )
+
+      registerKlTool(
+        server,
+        "kl_material_by_key",
+        "Material by idempotency key",
+        "Look up the material a kl_ingest call stored under an idempotency key (your tenant only). Returns materialId (null when absent), status, lifecycle, chunkCount, cardCount and createdAt. Requires knowledge:read.",
+        klMaterialByKeyInput,
+        async (args, extra) => {
+          try {
+            return jsonContent(await runTenantScoped(extra, async (d) => klMaterialByKey(d, args)))
+          } catch (error) {
+            return errorContent(
+              error instanceof Error ? error.message : "kl_material_by_key failed",
+            )
           }
         },
       )
@@ -412,7 +459,19 @@ const buildHandler = (limits: McpLimits) =>
 // the scopes a static key grants: knowledge + memory read/write/admin and
 // audit:write. Not knowledge:signal or the hitl:* scopes — mint a JWT for the
 // feedback loop and human-in-the-loop. Documented in docs/security-model.md.
+// Its tenant comes only from MCP_API_KEY_TENANT (read per request); without it
+// every tool call is refused.
 const API_KEY_PRINCIPAL = "00000000-0000-0000-0000-000000000001"
+
+if (
+  mcpSettings.MCP_API_KEY !== undefined &&
+  mcpSettings.MCP_API_KEY !== "" &&
+  (mcpSettings.MCP_API_KEY_TENANT === undefined || mcpSettings.MCP_API_KEY_TENANT === "")
+) {
+  console.warn(
+    "[MCP] MCP_API_KEY is set without MCP_API_KEY_TENANT: static-key tool calls will be refused (token has no tenant)",
+  )
+}
 const API_KEY_SCOPES = [
   "knowledge:read",
   "knowledge:write",
@@ -448,7 +507,11 @@ export const verifyMcpAccess = async (
       token: bearer,
       scopes: API_KEY_SCOPES,
       clientId: API_KEY_PRINCIPAL,
-      extra: { userUuid: API_KEY_PRINCIPAL, actorType: "service", tenantId: DEFAULT_TENANT_ID },
+      extra: {
+        userUuid: API_KEY_PRINCIPAL,
+        actorType: "service",
+        tenantId: mcpSettings.MCP_API_KEY_TENANT,
+      },
     }
   }
   const verified = await verifyMcpToken(bearer)

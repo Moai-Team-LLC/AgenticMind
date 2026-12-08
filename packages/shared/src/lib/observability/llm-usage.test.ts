@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import {
   addLlmUsage,
@@ -7,6 +7,12 @@ import {
   OTHER_MODELS,
   resetLlmUsage,
 } from "./llm-usage"
+
+// The totals are per process, and `bun test` runs every file in one process:
+// start from zero, not from what an earlier file's model calls left behind.
+beforeEach(() => {
+  resetLlmUsage()
+})
 
 afterEach(() => {
   resetLlmUsage()

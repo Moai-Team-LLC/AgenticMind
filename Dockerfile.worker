@@ -24,5 +24,10 @@ USER 1001:1001
 # DATABASE_URL       — Postgres (pgvector); also where the advisory-lock sweep runs
 # CHAT_API_KEY       — chat LLM for the feedback promoter's judge
 
+# Refuse to start unless row-level security provably holds for the runtime
+# login (packages/shared/src/database/role-guard.ts; exit 78 on failure). A
+# single-tenant install that logs in as the database owner sets it to "0".
+ENV AGENTICMIND_REQUIRE_RLS=1
+
 WORKDIR /app/apps/worker
 CMD ["bun", "--bun", "src/index.ts"]

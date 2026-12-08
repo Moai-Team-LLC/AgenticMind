@@ -18,6 +18,11 @@ import * as z from "zod"
  * Both are optional; with neither set the MCP endpoint is unreachable
  * (fail-closed).
  *
+ * - `MCP_API_KEY_TENANT` is the tenant a static-key request runs in. There is
+ *   no implicit default: a static key without it is refused at the tool layer
+ *   ("token has no tenant"). Single-tenant installs set the default tenant
+ *   00000000-0000-0000-0000-000000000000 explicitly.
+ *
  * Input limits (GHSA-46jr-4wx8-v453), parsed by apps/server/src/mcp-limits.ts:
  * - `MCP_MAX_REQUEST_BODY_BYTES` caps the /mcp request body before it is read
  *   into memory or parsed.
@@ -29,12 +34,15 @@ export const mcpSettings = createEnv({
   server: {
     AUTH_SECRET: z.string().optional(),
     MCP_API_KEY: z.string().min(24).optional(),
+    // An empty value means unset (static-key calls refused), not a start failure.
+    MCP_API_KEY_TENANT: z.preprocess((v) => (v === "" ? undefined : v), z.uuid().optional()),
     MCP_MAX_REQUEST_BODY_BYTES: z.string().optional(),
     MCP_MAX_TOOL_INPUT_ELEMENTS: z.string().optional(),
   },
   runtimeEnv: {
     AUTH_SECRET: process.env.AUTH_SECRET,
     MCP_API_KEY: process.env.MCP_API_KEY,
+    MCP_API_KEY_TENANT: process.env.MCP_API_KEY_TENANT,
     MCP_MAX_REQUEST_BODY_BYTES: process.env.MCP_MAX_REQUEST_BODY_BYTES,
     MCP_MAX_TOOL_INPUT_ELEMENTS: process.env.MCP_MAX_TOOL_INPUT_ELEMENTS,
   },

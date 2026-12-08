@@ -30,10 +30,18 @@ USER 1001:1001
 # CHAT_API_KEY       — chat/synthesis LLM (OpenAI-compatible; CHAT_BASE_URL to override)
 # S3_*               — optional S3-compatible blob storage for ingested materials
 
+# Refuse to start unless row-level security provably holds for the runtime
+# login (packages/shared/src/database/role-guard.ts; exit 78 on failure). A
+# single-tenant install that logs in as the database owner sets it to "0".
+ENV AGENTICMIND_REQUIRE_RLS=1
+
 ARG PORT
 ENV PORT=${PORT:-3000}
 EXPOSE ${PORT}
 
 WORKDIR /app/apps/server
 # Run the server directly under Bun (native TS; resolves @/ via tsconfig paths).
+# Token admin ships with it (copied with apps/server by turbo prune):
+#   bun scripts/mint-token.ts --tenant <uuid> --out <file>
+#   bun scripts/revoke-token.ts --jti <uuid>
 CMD ["bun", "--bun", "src/index.ts"]

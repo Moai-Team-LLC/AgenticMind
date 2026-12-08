@@ -9,6 +9,7 @@
  *   *    /mcp[/*]        → MCP streamable HTTP (bearer typ="mcp" JWT required)
  */
 
+import { enforceDbRoleGuard } from "@agenticmind/shared/database/role-guard"
 import { isClientDisconnectError } from "@agenticmind/shared/lib/client-disconnect"
 import { resolveActiveProfile } from "@agenticmind/shared/lib/profile"
 
@@ -81,6 +82,10 @@ const fetchHandler = (req: Request): Response | Promise<Response> => {
 
   return new Response("Not found", { status: 404 })
 }
+
+// Multi-tenant boot guard (AGENTICMIND_REQUIRE_RLS=1): prove row-level security
+// holds for this login before serving a single request; exits 78 otherwise.
+await enforceDbRoleGuard("server")
 
 // Serve on whichever runtime is actually present. Bun ships a native HTTP
 // server; on Node we use @hono/node-server, which runs a `fetch` handler with

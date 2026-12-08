@@ -19,12 +19,18 @@ import {
 import { answerCache, askClusterMembers, askTelemetry } from "@agenticmind/shared/database/schema"
 import { shouldJoinCluster } from "@agenticmind/shared/lib/knowledge/clustering"
 import { embedKnowledgeText } from "@agenticmind/shared/lib/knowledge/llm"
+import { sqlstateOf } from "@agenticmind/shared/lib/observability/safe-error"
 import { and, asc, eq, gt, isNull } from "drizzle-orm"
 import { ResultAsync } from "neverthrow"
 
-export type BuilderError = { readonly type: "builder_error"; readonly message: string }
-const builderError = (message: string): BuilderError => {
-  return { type: "builder_error", message }
+/** `message` is driver text and may carry tenant content; log `type` and `sqlstate`. */
+export type BuilderError = {
+  readonly type: "builder_error"
+  readonly message: string
+  readonly sqlstate?: string | undefined
+}
+const builderError = (message: string, sqlstate?: string): BuilderError => {
+  return { type: "builder_error", message, sqlstate }
 }
 
 export type SweepResult = {
@@ -159,6 +165,6 @@ export const sweepFeedbackClusters = (props: {
 
       return { scanned, joined, newClusters, maxSeen }
     })(),
-    (e) => builderError(e instanceof Error ? e.message : String(e)),
+    (e) => builderError(e instanceof Error ? e.message : String(e), sqlstateOf(e)),
   )
 }

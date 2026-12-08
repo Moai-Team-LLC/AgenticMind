@@ -140,6 +140,11 @@ export const configuredEmbeddingModelId = (): string =>
 
 let cached: EmbeddingsProvider | null = null
 
+/** Test-only: forget the resolved provider so changed settings take effect. */
+export const resetEmbeddingsProviderForTests = (): void => {
+  cached = null
+}
+
 /** Resolves the configured embeddings provider (singleton). */
 export const embeddingsProvider = (): EmbeddingsProvider => {
   if (cached !== null) {

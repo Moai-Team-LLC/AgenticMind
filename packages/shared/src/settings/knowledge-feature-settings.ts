@@ -43,6 +43,13 @@ export const knowledgeFeatureSettings = createEnv({
     // Answer-side PII redaction. ON by default (only "false" disables) — the
     // answer + citation snippets are scrubbed of email/phone/card/SSN/IPv4.
     KNOWLEDGE_PII_REDACTION: z.string().optional(),
+    // mem_write PII scrubbing of the stored belief object: "redact" (default)
+    // or "off". Independent of KNOWLEDGE_PII_REDACTION, which covers answers.
+    // An empty value means unset, i.e. the default "redact".
+    KNOWLEDGE_MEMORY_PII_REDACTION: z.preprocess(
+      (v) => (v === "" ? undefined : v),
+      z.enum(["redact", "off"]).optional(),
+    ),
     // Anti-entrenchment demotion sweep (worker): demote a promoted resolution
     // card whose cluster later accrued net-negative feedback to `deprecated`.
     // Off by default — it only acts on the self-improving promoter's output, so
@@ -70,6 +77,7 @@ export const knowledgeFeatureSettings = createEnv({
     KNOWLEDGE_EVAL_HARVEST: process.env.KNOWLEDGE_EVAL_HARVEST,
     KNOWLEDGE_ACCEPTANCE_EVALUATOR: process.env.KNOWLEDGE_ACCEPTANCE_EVALUATOR,
     KNOWLEDGE_PII_REDACTION: process.env.KNOWLEDGE_PII_REDACTION,
+    KNOWLEDGE_MEMORY_PII_REDACTION: process.env.KNOWLEDGE_MEMORY_PII_REDACTION,
     KNOWLEDGE_DEMOTION_ENABLED: process.env.KNOWLEDGE_DEMOTION_ENABLED,
     S3_BUCKET: process.env.S3_BUCKET ?? process.env.SPACES_KNOWLEDGE_BUCKET,
     GOOGLE_OAUTH_CLIENT_ID: process.env.GOOGLE_OAUTH_CLIENT_ID,

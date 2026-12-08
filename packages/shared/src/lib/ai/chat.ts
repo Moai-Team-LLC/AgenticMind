@@ -21,6 +21,11 @@ const DEFAULT_CHAT_BASE_URL = "https://api.openai.com/v1"
 type CompatProvider = ReturnType<typeof createOpenAICompatible>
 let compat: CompatProvider | null = null
 
+/** Test-only: forget the resolved provider so changed settings take effect. */
+export const resetChatProviderForTests = (): void => {
+  compat = null
+}
+
 const compatProvider = (): CompatProvider => {
   if (compat !== null) {
     return compat

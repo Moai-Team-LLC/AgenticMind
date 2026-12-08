@@ -6,8 +6,41 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Boot role guard.** With `AGENTICMIND_REQUIRE_RLS=1` (set in both images) the
+  server and the worker refuse to start (exit 78) unless row-level security
+  provably holds for the runtime login: not a superuser or BYPASSRLS, a member of
+  `DATABASE_APP_ROLE`, owning no table, an empty default tenant that makes a
+  query outside a tenant fail, a probe in a fresh tenant that sees nothing, and
+  every tenant table, view and foreign table covered. GraphRAG on is refused.
+  The single-tenant `deploy/docker-compose.yml` logs in as the owner and opts
+  out with `AGENTICMIND_REQUIRE_RLS=0`.
+- **No default-tenant fallback for MCP calls.** A credential without a tenant is
+  refused (`unauthorized: token has no tenant`). The static `MCP_API_KEY` gets a
+  tenant only from the new `MCP_API_KEY_TENANT`. **Upgrade note:** a static-key
+  install must set `MCP_API_KEY_TENANT` (the self-host compose sets the default
+  tenant).
+- **Worker per tenant.** `WORKER_TENANTS` (comma-separated UUIDs, default the
+  default tenant; empty or malformed refuses to start) is intersected with the
+  tenants holding active tokens; each sweep runs inside that tenant and logs
+  `sweep tenant=… kind=… scanned=…`. Assurance drift runs for the default tenant
+  only. The knowledge-feedback lock is transaction-scoped.
+- **Rate limits per tenant.** One principal holding tokens in two tenants no
+  longer collides on a single rate-limit row (which failed the RLS check and
+  aborted `kl_ingest`, `kl_ask_global` and `mem_write` in the second tenant).
+- **Human-in-the-loop stays in the default tenant.** `hitl_requests` has no
+  `tenant_id` yet, so the boot role guard lists it as a global table and the
+  `hitl_request`, `hitl_respond` and `hitl_get` tools refuse every other tenant
+  (`<tool>: human-in-the-loop is available only in the default tenant`).
+
 ### Added
 
+- `kl_ingest`: optional `idempotencyKey` and `cards`; results carry `existed`
+  and `cardCount`. New read tool `kl_material_by_key`. MCP contract `1.11.0`.
+- `apps/server/scripts/mint-token.ts` (`--tenant` and `--out` required; the
+  token goes only into a new 0600 file) and `revoke-token.ts --jti`.
+- `KNOWLEDGE_MEMORY_PII_REDACTION=redact|off` for `mem_write` (default redact).
 - **The eval gate reports what a run cost.** Token usage is now also totalled
   per process and per model, fed from the same point as the per-call usage span;
   `bun run eval` (and the weekly eval-gate log and job summary) ends with one
@@ -22,6 +55,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- PII scrubber: candidates are validated (Luhn for cards, phone shape) so
+  dates, versions, amounts and ids are no longer redacted, and the scan is
+  linear (a hostile 100k-character input took seconds).
 - **A manual eval-gate run restricted with `only` no longer fails on floors it
   never measured.** With `EVAL_ONLY` set, a floor on a mode the run does not select
   is skipped and printed as `floor N% not applied — mode not selected by EVAL_ONLY`

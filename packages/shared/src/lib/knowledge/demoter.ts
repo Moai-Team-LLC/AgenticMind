@@ -22,11 +22,17 @@ import {
   DEMOTION_SCORE_THRESHOLD,
 } from "@agenticmind/shared/lib/knowledge/clustering"
 import { demotionReason, shouldDemote } from "@agenticmind/shared/lib/knowledge/demotion"
+import { sqlstateOf } from "@agenticmind/shared/lib/observability/safe-error"
 import { ResultAsync } from "neverthrow"
 
-export type DemoterError = { readonly type: "demoter_error"; readonly message: string }
-const demoterError = (message: string): DemoterError => {
-  return { type: "demoter_error", message }
+/** `message` is driver text and may carry tenant content; log `type` and `sqlstate`. */
+export type DemoterError = {
+  readonly type: "demoter_error"
+  readonly message: string
+  readonly sqlstate?: string | undefined
+}
+const demoterError = (message: string, sqlstate?: string): DemoterError => {
+  return { type: "demoter_error", message, sqlstate }
 }
 
 export type DemoteResult = { scanned: number; demoted: number; skipped: number }
@@ -96,6 +102,6 @@ export const sweepDemoteCards = (props: {
 
       return { scanned: candidates.length, demoted, skipped }
     })(),
-    (e) => demoterError(e instanceof Error ? e.message : String(e)),
+    (e) => demoterError(e instanceof Error ? e.message : String(e), sqlstateOf(e)),
   )
 }
