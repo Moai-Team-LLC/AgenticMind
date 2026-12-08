@@ -66,17 +66,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   event time, else capture time). The narrowing lives in the one retrieval
   predicate, so it holds for passages and cards alike. Graph relations record
   no material they came from, so a scoped `kl_ask_global` is answered without
-  graph context. A material without a source takes `occurredAt` and
-  `knowledgeType` from its `kl_ingest` (migration 0024; a repeated key fills
-  one still unset and never rewrites it); without them it stays canonical and
-  dated by its ingest. Omitted, retrieval is as before. Citations label a card
-  drawn from evidence without a verbatim span as `inference`; the synthesis
-  prompt says what a non-canonical source stands for. A scoped call bypasses
-  the answer cache, which does not key on the scope yet. An unscoped call is
-  served from the cache only while every material it cites passes the same
-  predicate: a superseded revision, an unavailable or a retracted source stops
-  it at once, not when the TTL runs out. Every field of contract 1.12.0 is now
-  served.
+  graph context, and an unscoped one is offered only paths whose every entity
+  a current, visible material mentions. A material without a source takes
+  `occurredAt` and `knowledgeType` from its `kl_ingest` (migration 0024; a
+  repeated key fills one still unset and never rewrites it); without them it
+  stays canonical and dated by its ingest. Omitted, retrieval is as before.
+  Citations label a card drawn from evidence without a verbatim span as
+  `inference`; the synthesis prompt says what a non-canonical source stands
+  for. A scoped call bypasses the answer cache, which does not key on the
+  scope yet. An unscoped call is served from the cache only while every
+  material it cites passes the same predicate: a superseded revision, an
+  unavailable or a retracted source stops it at once, not when the TTL runs
+  out. Every field of contract 1.12.0 is now served.
 
 - **Cards from the whole document.** Card extraction no longer reads only
   the first 16 000 characters: the text is cut into line-aligned windows

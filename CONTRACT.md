@@ -226,7 +226,9 @@ material without a source, the one its `kl_ingest` gave), falling back to when
 it was captured. The filters apply to passages and cards alike, before
 ranking. Graph relations record no material they came from, so a scoped
 `kl_ask_global` is answered without graph context; an unscoped one keeps it,
-as before 1.12. Search hits and citations gain the source fields
+offering only paths whose every entity a retrievable material mentions (a
+source's current revision, never a retracted or unavailable source). Search
+hits and citations gain the source fields
 `sourceId`, `revisionId`, `sourceType`, `isCurrent`, `knowledgeType`,
 `occurredAt`, `sourceUrl`, `segmentRange`, `speaker`, `startMs`, `endMs`,
 `provenance` and `warnings` (null for a material without a source).

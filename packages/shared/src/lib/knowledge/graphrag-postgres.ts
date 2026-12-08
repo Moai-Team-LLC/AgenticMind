@@ -19,6 +19,7 @@ import type {
 } from "@agenticmind/shared/lib/knowledge/graphrag"
 import type { SQL } from "drizzle-orm"
 
+import { retrievableMaterial } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import {
   kgEntities,
   kgMentions,
@@ -41,6 +42,11 @@ const wrap = <T>(fn: () => Promise<T>): ResultAsync<T, GraphError> =>
  * (n0, r1, …) are interpolated via `sql.raw` — they derive from the typed spec,
  * never from user input. Every value is a bound parameter. Mirrors the Neo4j
  * `buildMultiHopCypher`.
+ *
+ * A relation records no material it came from, so every entity on a path must
+ * be mentioned by a material retrieval may return (a source's current revision,
+ * never a retracted or unavailable source): a path through an entity that only a
+ * superseded revision or a hidden source mentions is not offered as context.
  */
 const buildMultiHopSql = (spec: MultiHopSpec, limit: number): SQL => {
   const minConf = spec.minConfidence ?? 0
@@ -75,6 +81,14 @@ const buildMultiHopSql = (spec: MultiHopSpec, limit: number): SQL => {
   }
 
   const pathLen = spec.hops.length + 1
+  for (let i = 0; i < pathLen; i++) {
+    const m = sql.raw(`m${i}`)
+    conds.push(sql`exists (
+      select 1 from kg_mentions ${m}
+      where ${m}.entity_id = ${sql.raw(`n${i}.entity_id`)}
+        and ${retrievableMaterial(sql.raw(`m${i}.material_id`))}
+    )`)
+  }
   const idCols: string[] = []
   const nameCols: string[] = []
   const typeCols: string[] = []
