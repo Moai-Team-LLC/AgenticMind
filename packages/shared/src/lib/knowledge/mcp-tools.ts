@@ -46,7 +46,7 @@ import {
   getMaterialStats,
 } from "@agenticmind/shared/database/query/knowledge/materials"
 import { checkRateLimit } from "@agenticmind/shared/database/query/knowledge/rate-limits"
-import { isScoped } from "@agenticmind/shared/database/query/knowledge/retrievable"
+import { isScoped, retrievableMaterial } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import {
   insertSkillVersion,
   upsertSkill,
@@ -101,6 +101,7 @@ import { LIFECYCLES } from "@agenticmind/shared/lib/knowledge/source-trust"
 import { SourceInputError, upsertSource } from "@agenticmind/shared/lib/knowledge/source-upsert"
 import { compileSkillLive } from "@agenticmind/shared/lib/skill/compile-live"
 import { aiSettings } from "@agenticmind/shared/settings/ai-settings"
+import { sql } from "drizzle-orm"
 import { createHash, randomUUID } from "node:crypto"
 import * as z from "zod"
 
@@ -385,7 +386,11 @@ export const klAskGlobal = async (deps: McpToolDeps, args: z.infer<typeof klAskG
 
 export const klGetMaterialInput = z.object({ id: z.string().min(1) })
 
-/** Kl_get_material — fetch a single material's metadata by id. */
+/**
+ * Kl_get_material — fetch a single material's metadata by id. A material of a
+ * retracted or unavailable source reads exactly like a missing one; a
+ * superseded revision's material stays readable (history mode cites it).
+ */
 export const klGetMaterial = async (
   deps: McpToolDeps,
   args: z.infer<typeof klGetMaterialInput>,
@@ -395,6 +400,12 @@ export const klGetMaterial = async (
     throw new Error(`kl_get_material: ${res.error.message}`)
   }
   if (res.value === null) {
+    throw new Error("kl_get_material: not found")
+  }
+  const visible = await deps.tx.execute(
+    sql`select ${retrievableMaterial(sql`${res.value.id}::uuid`, { mode: "history" })} as ok`,
+  )
+  if ((visible.rows[0] as { ok?: boolean } | undefined)?.ok !== true) {
     throw new Error("kl_get_material: not found")
   }
   return res.value

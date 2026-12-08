@@ -11,7 +11,11 @@ import { EMBEDDING_DIMENSIONS } from "@agenticmind/shared/database/schema/knowle
 import { pendingJobTenants } from "@agenticmind/shared/lib/knowledge/_test-ingestion"
 import { nopBlobStore } from "@agenticmind/shared/lib/knowledge/blobstore"
 import { runIngestionTick } from "@agenticmind/shared/lib/knowledge/ingestion-runner"
-import { klForget, klSetSourceAvailability } from "@agenticmind/shared/lib/knowledge/mcp-tools"
+import {
+  klForget,
+  klGetMaterial,
+  klSetSourceAvailability,
+} from "@agenticmind/shared/lib/knowledge/mcp-tools"
 import { klForgetSourceOutput } from "@agenticmind/shared/lib/knowledge/source-contract"
 import { SourceInputError, upsertSource } from "@agenticmind/shared/lib/knowledge/source-upsert"
 import { sql } from "drizzle-orm"
@@ -396,6 +400,32 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
       expect(await visible(ms)).toHaveLength(1)
       expect(await setAvailable(id, false, OTHER, ADMIN)).toEqual({ outcome: "updated" })
       expect(await events(v1.sourceId ?? "")).toEqual(["unavailable", "available", "unavailable"])
+    })
+
+    it("kl_get_material reads a hidden source's material as not found, a superseded one as found", async () => {
+      const id = identity()
+      const v1 = await indexed(id, "first draft")
+      await indexed(id, "second draft")
+      const [old, current] = await materialsOf(v1.sourceId ?? "")
+      const read = async (materialId: string) =>
+        inTenant(async (tx) =>
+          klGetMaterial(deps(tx, ACTOR, WRITE), { id: materialId }).then(
+            (m) => `found ${m.id}`,
+            (error: unknown) => String(error),
+          ),
+        )
+      const missing = await read(randomUUID())
+      expect(missing).toBe("Error: kl_get_material: not found")
+      // A superseded revision stays readable: history mode cites it.
+      expect(await read(old ?? "")).toBe(`found ${old}`)
+      expect(await read(current ?? "")).toBe(`found ${current}`)
+      await setAvailable(id, false)
+      expect(await read(current ?? "")).toBe(missing)
+      expect(await read(old ?? "")).toBe(missing)
+      await setAvailable(id, true)
+      expect(await read(current ?? "")).toBe(`found ${current}`)
+      await inTenant(async (tx) => klForget(deps(tx), { id: v1.sourceId ?? "" }))
+      expect(await read(current ?? "")).toBe(missing)
     })
 
     it("a new revision makes an unavailable source answer again; a retracted one stays not_found", async () => {
