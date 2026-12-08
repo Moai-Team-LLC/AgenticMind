@@ -62,6 +62,28 @@ describe("splitSegments", () => {
       })
     }
   })
+
+  it("does not repeat an utterance alone when the next one cannot join it", () => {
+    const opening = [
+      seg("A", "first point about export", 0, 1000),
+      seg("B", "second point on setup", 1000, 2000),
+    ]
+    // Too long for any passage; fits alone but not after "B: second point on setup".
+    const third = {
+      tooLong: "word ".repeat(60).trim(),
+      tooLongTogether: "x".repeat(100),
+    }
+    for (const [name, text] of Object.entries(third)) {
+      const pieces = splitSegments([...opening, seg("C", text, 2000, 9000)], { maxRunes: 120 })
+      const ranges = pieces.map((p) => `${p.segmentFrom}-${p.segmentTo}`)
+      expect(ranges.length, `${name}: ${ranges.join(", ")}`).toBeGreaterThan(1)
+      // Utterance 1 already closes the first passage; it gets no passage of its own.
+      expect(
+        ranges.filter((r) => r !== "2-2"),
+        `${name}: ${ranges.join(", ")}`,
+      ).toEqual(["0-1"])
+    }
+  })
 })
 
 const DB_URL = process.env.DATABASE_URL ?? ""

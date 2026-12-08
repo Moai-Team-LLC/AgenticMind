@@ -275,8 +275,11 @@ export const splitSegments = (
     if (j + 1 >= lines.length) {
       break
     }
-    // Overlap one utterance when the passage held more than one.
-    i = j > i ? j : j + 1
+    // Overlap one utterance when the passage held more than one and the next
+    // utterance can join it; otherwise the overlap would stand alone, a copy of
+    // the end of this passage.
+    const joins = (sizes[j] ?? 0) + 1 + (sizes[j + 1] ?? 0) <= maxRunes
+    i = j > i && joins ? j : j + 1
   }
   return out
 }
