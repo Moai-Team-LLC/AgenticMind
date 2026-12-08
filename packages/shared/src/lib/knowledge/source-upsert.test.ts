@@ -338,6 +338,26 @@ describe.skipIf(DB_URL === "")("source registry and upsert (real Postgres)", () 
       expect(second.materialId).toBe(first.materialId)
     })
 
+    it("kl_ingest refuses a source together with an idempotencyKey, and writes nothing", async () => {
+      const id = identity()
+      await expect(
+        withTenant(db, TENANT, async (tx) =>
+          klIngest(deps(tx), {
+            title: "Weekly notes",
+            text: "Decided to ship on Friday.",
+            source: id,
+            idempotencyKey: `both:${id.externalId}`,
+          }),
+        ),
+      ).rejects.toThrow(
+        "kl_ingest: pass either 'source' (idempotent by content) or 'idempotencyKey', not both",
+      )
+      const left = await db.execute(
+        sql`select count(*)::int as n from knowledge_sources where external_id = ${id.externalId}`,
+      )
+      expect((left.rows[0] as { n: number }).n).toBe(0)
+    })
+
     it("kl_upsert_source refuses with the tool name, and the job reports its source", async () => {
       await expect(
         withTenant(db, TENANT, async (tx) =>
