@@ -189,6 +189,35 @@ describe.skipIf(DB_URL === "")("background ingestion (real Postgres)", () => {
     expect((await count("knowledge_cards", out.materialId)).n).toBe(1)
   })
 
+  it("a repeated key of a material indexed before jobs existed reports how that ended", async () => {
+    // Materials from before 1.12 have no job; their own status is all there is.
+    const legacy = async (status: string) => {
+      const key = `legacy-${status}-${randomUUID()}`
+      const id = await withTenant(db, TENANT, async (tx) => {
+        const res = await tx.execute(
+          sql`insert into materials (title, source, status, metadata) values ('legacy', 'manual', ${status}, jsonb_build_object('idempotencyKey', ${key}::text)) returning id::text as id`,
+        )
+        return (res.rows[0] as { id: string }).id
+      })
+      track(id)
+      const out = (await ingest({ idempotencyKey: key, budgetMs: 10_000 }))._unsafeUnwrap()
+      expect(out.materialId).toBe(id)
+      expect(out.existed).toBe(true)
+      return { status: out.status, ingestionStatus: out.ingestionStatus, jobId: out.jobId }
+    }
+    expect(await legacy("failed")).toEqual({
+      status: "failed",
+      ingestionStatus: "failed",
+      jobId: null,
+    })
+    // Control: an indexed one is ready.
+    expect(await legacy("embedded")).toEqual({
+      status: "embedded",
+      ingestionStatus: "ready",
+      jobId: null,
+    })
+  })
+
   it("an async ingest returns a queued job at once, and a repeated delivery finds the same job", async () => {
     const title = `b1-async-${randomUUID()}`
     const first = (await ingest({ title, async: true }))._unsafeUnwrap()

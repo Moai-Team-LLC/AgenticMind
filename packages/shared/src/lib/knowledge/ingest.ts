@@ -220,6 +220,9 @@ const claimIdempotencyKey = async (tx: Transaction, key: string): Promise<Ingest
     throw ingestError(`idempotency job: ${job.error.message}`)
   }
   const running = job.value !== null && job.value.stage !== "done" ? job.value : null
+  // No job: a material indexed inline (or before 1.12). Only an embedded one is
+  // ready; anything else will not progress, and saying `ready` would hide that.
+  const settled: IngestionStatus = earlier.status === "embedded" ? "ready" : "failed"
   return {
     materialId: earlier.id,
     title: earlier.title,
@@ -229,7 +232,7 @@ const claimIdempotencyKey = async (tx: Transaction, key: string): Promise<Ingest
     entities: 0,
     relations: 0,
     existed: true,
-    ingestionStatus: running !== null ? (running.status as IngestionStatus) : "ready",
+    ingestionStatus: running !== null ? (running.status as IngestionStatus) : settled,
     jobId: running?.id ?? null,
   }
 }
