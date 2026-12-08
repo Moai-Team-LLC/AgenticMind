@@ -46,7 +46,10 @@ import {
   getMaterialStats,
 } from "@agenticmind/shared/database/query/knowledge/materials"
 import { checkRateLimit } from "@agenticmind/shared/database/query/knowledge/rate-limits"
-import { isScoped, retrievableMaterial } from "@agenticmind/shared/database/query/knowledge/retrievable"
+import {
+  isScoped,
+  retrievableMaterial,
+} from "@agenticmind/shared/database/query/knowledge/retrievable"
 import {
   insertSkillVersion,
   upsertSkill,

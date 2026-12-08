@@ -5,7 +5,10 @@ import type { Database } from "@agenticmind/shared/database/client"
 import type { Citation } from "@agenticmind/shared/lib/knowledge/synth"
 
 import { createClient, withTenant } from "@agenticmind/shared/database/client"
-import { lookupAnswer, storeAnswer } from "@agenticmind/shared/database/query/knowledge/answer-cache"
+import {
+  lookupAnswer,
+  storeAnswer,
+} from "@agenticmind/shared/database/query/knowledge/answer-cache"
 import { searchChunks } from "@agenticmind/shared/database/query/knowledge/chunks"
 import { EMBEDDING_DIMENSIONS } from "@agenticmind/shared/database/schema/knowledge/_config"
 import { hashQuestion } from "@agenticmind/shared/lib/knowledge/answer-cache-keys"
