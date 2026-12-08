@@ -1,3 +1,6 @@
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
+-- Fails fast on a live table instead of queueing writes (and, for chunks,
+-- searches) behind an open ingest; a failed run rolls back and is rerun.
 CREATE TABLE "ingestion_jobs" (
 	"tenant_id" uuid DEFAULT coalesce(current_setting('app.current_tenant', true), '00000000-0000-0000-0000-000000000000')::uuid NOT NULL,
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
