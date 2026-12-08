@@ -10,13 +10,13 @@ import { claimIngestionJobs } from "@agenticmind/shared/database/query/knowledge
 import { EMBEDDING_DIMENSIONS } from "@agenticmind/shared/database/schema/knowledge/_config"
 import { pendingJobTenants } from "@agenticmind/shared/lib/knowledge/_test-ingestion"
 import { nopBlobStore } from "@agenticmind/shared/lib/knowledge/blobstore"
-import { ingestText } from "@agenticmind/shared/lib/knowledge/ingest"
+import { ingestText, SYNC_INGEST_BUDGET_MS } from "@agenticmind/shared/lib/knowledge/ingest"
 import {
   INGESTION_ERROR_MESSAGES,
   retryDelaySeconds,
   runIngestionTick,
 } from "@agenticmind/shared/lib/knowledge/ingestion-runner"
-import { klGetIngestionStatus } from "@agenticmind/shared/lib/knowledge/mcp-tools"
+import { ingestRunMode, klGetIngestionStatus } from "@agenticmind/shared/lib/knowledge/mcp-tools"
 import { klGetIngestionStatusOutput } from "@agenticmind/shared/lib/knowledge/source-contract"
 import { sql } from "drizzle-orm"
 import { errAsync, okAsync, ResultAsync } from "neverthrow"
@@ -37,6 +37,16 @@ describe("retryDelaySeconds", () => {
     expect(retryDelaySeconds(3, () => 0)).toBe(96)
     expect(retryDelaySeconds(3, () => 0.999)).toBe(144)
     expect(retryDelaySeconds(20, () => 0.5)).toBe(3600)
+  })
+})
+
+describe("kl_ingest run mode", () => {
+  it("runs a 1.11 call inline; async picks the queue or the request's time cap", () => {
+    // A 1.11 caller (mind-sync) reads cardCount from this answer and never asks
+    // again, so it must not get a partial count from a time-capped run.
+    expect(ingestRunMode({})).toEqual({})
+    expect(ingestRunMode({ async: false })).toEqual({ budgetMs: SYNC_INGEST_BUDGET_MS })
+    expect(ingestRunMode({ async: true })).toEqual({ async: true })
   })
 })
 

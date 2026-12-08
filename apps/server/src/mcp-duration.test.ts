@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest"
 import { MCP_MAX_DURATION_SECONDS } from "./mcp-limits"
 
 /**
- * A synchronous kl_ingest must answer before mcp-handler ends the request —
+ * A kl_ingest with `async: false` must answer before mcp-handler ends the request —
  * otherwise the caller gets an empty response for a material that was in fact
  * stored, retries, and duplicates it. The budget leaves room for the writes
  * and the job hand-off that follow the last model step.

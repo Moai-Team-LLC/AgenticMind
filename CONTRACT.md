@@ -237,10 +237,13 @@ extraction off on the `source` path too.
 `status` is still the **material's** status (`embedded` once its passages are
 stored), plus `chunkCount`, `cardCount` and `existed` — and gains
 `ingestionStatus` (the background job's status, `ready` when nothing is left)
-and `jobId`. It answers within the request's time cap: a step that would run past
-it (typically card extraction of a long text) is handed to a background job and
-the result says `ingestionStatus: "text_ready"` (or `queued`) with that `jobId` —
-never an empty response. `cardCount` then counts the cards stored so far. A
+and `jobId`. Without `async` the call runs inline exactly as in 1.11: it answers
+once every step is done, so `cardCount` is final and `ingestionStatus` is
+`ready`. `async: false` answers within the request's time cap instead: a step
+that would run past it (typically card extraction of a long text) is handed to a
+background job and the result says `ingestionStatus: "text_ready"` (or `queued`)
+with that `jobId` — never an empty response; `cardCount` then counts the cards
+stored so far. A
 repeated `async` delivery of the same ingest answers its existing job with
 `existed: true`; an `idempotencyKey` whose material is still being indexed
 reports that job.

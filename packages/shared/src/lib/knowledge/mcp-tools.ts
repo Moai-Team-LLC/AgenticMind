@@ -685,9 +685,29 @@ export const klIngestInput = z.object({
   /** Make the ingest idempotent: the same source + content is a no-op, changed
    * content becomes a new revision (the kl_upsert_source path). */
   source: ingestSourceField.optional(),
-  /** Return at once with a job id; read progress with kl_get_ingestion_status. */
+  /** true: return at once with a job id (see kl_get_ingestion_status). false:
+   * answer within the request's time cap, the rest in a background job.
+   * Omitted: run inline, as in 1.11. */
   async: z.boolean().optional(),
 })
+
+/**
+ * How a kl_ingest call runs. Without `async` it is the 1.11 call and runs inline,
+ * as before: the answer carries every card. `async: false` answers within the
+ * request's time cap and hands what does not fit to a background job;
+ * `async: true` queues at once.
+ */
+export const ingestRunMode = (args: {
+  async?: boolean
+}): { async: true } | { budgetMs: number } | Record<string, never> => {
+  if (args.async === true) {
+    return { async: true }
+  }
+  if (args.async === false) {
+    return { budgetMs: SYNC_INGEST_BUDGET_MS }
+  }
+  return {}
+}
 
 /**
  * Kl_ingest -- push text into the knowledge base (chunk + embed + cards +
@@ -745,9 +765,7 @@ export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestI
     trustTier: args.trustTier,
     idempotencyKey: args.idempotencyKey,
     createdBy: deps.actorUuid ?? null,
-    // Async returns at once; otherwise the request stays inside its time cap and a
-    // background job finishes whatever does not fit (never an empty response).
-    ...(args.async === true ? { async: true } : { budgetMs: SYNC_INGEST_BUDGET_MS }),
+    ...ingestRunMode(args),
   })
   if (res.isErr()) {
     throw new Error(`kl_ingest: ${res.error.message}`)
