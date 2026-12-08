@@ -6,14 +6,16 @@
  */
 
 import type { Transaction } from "@agenticmind/shared/database/client"
+import type { RetrievalScope } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import type { ScoredHit } from "@agenticmind/shared/lib/knowledge/blend"
 import type { AnyColumn, SQL } from "drizzle-orm"
 
 import { mapDatabaseError } from "@agenticmind/shared/database/database-error"
+import { retrievableMaterial } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import { chunks } from "@agenticmind/shared/database/schema"
 import { SUPPORTED_LANGUAGES } from "@agenticmind/shared/database/schema/knowledge/_config"
 import { toVectorLiteral } from "@agenticmind/shared/lib/knowledge/vector"
-import { asc, eq, isNotNull, sql } from "drizzle-orm"
+import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm"
 import { ResultAsync } from "neverthrow"
 
 /** A chunk to persist. embedding is null until the embedder fills it in. */
@@ -23,6 +25,11 @@ export type ChunkInput = {
   tokenCount?: number | null
   embedding?: number[] | null
   embeddingModel?: string | null
+  segmentFrom?: number | null
+  segmentTo?: number | null
+  startMs?: number | null
+  endMs?: number | null
+  speaker?: string | null
 }
 
 /** A search result. Score is cosine similarity (vector) or ts_rank_cd (BM25). */
@@ -53,6 +60,11 @@ export const upsertChunks = (props: {
               tokenCount: c.tokenCount ?? null,
               embedding: c.embedding ?? null,
               embeddingModel: c.embeddingModel ?? null,
+              segmentFrom: c.segmentFrom ?? null,
+              segmentTo: c.segmentTo ?? null,
+              startMs: c.startMs ?? null,
+              endMs: c.endMs ?? null,
+              speaker: c.speaker ?? null,
               ftsConfig: config,
               bodyTsv: sql`to_tsvector(${config}::regconfig, coalesce(${c.body}, ''))`,
             }
@@ -113,6 +125,7 @@ export const searchChunks = (props: {
   queryEmbedding: number[]
   limit?: number
   offset?: number
+  scope?: RetrievalScope
 }): ResultAsync<KnowledgeHit[], ReturnType<typeof mapDatabaseError>> => {
   const limit =
     props.limit !== undefined && props.limit > 0 && props.limit <= 100 ? props.limit : 10
@@ -128,7 +141,7 @@ export const searchChunks = (props: {
         score: sql<number>`1 - (${chunks.embedding} <=> ${literal}::vector)`.as("score"),
       })
       .from(chunks)
-      .where(isNotNull(chunks.embedding))
+      .where(and(isNotNull(chunks.embedding), retrievableMaterial(chunks.materialId, props.scope)))
       .orderBy(sql`${chunks.embedding} <=> ${literal}::vector`)
       .limit(limit)
       .offset(offset),
@@ -186,6 +199,7 @@ export const searchChunksBm25 = (props: {
   query: string
   variants?: string[]
   limit?: number
+  scope?: RetrievalScope
 }): ResultAsync<KnowledgeHit[], ReturnType<typeof mapDatabaseError>> => {
   const variants = dedupeVariants(props.query, props.variants)
   if (variants.length === 0) {
@@ -211,9 +225,50 @@ export const searchChunksBm25 = (props: {
         score: sql<number>`ts_rank_cd(${chunks.bodyTsv}, ${tsQuery})`.as("score"),
       })
       .from(chunks)
-      .where(whereClause)
+      .where(and(whereClause, retrievableMaterial(chunks.materialId, props.scope)))
       .orderBy(sql`ts_rank_cd(${chunks.bodyTsv}, ${tsQuery}) DESC`)
       .limit(limit),
     mapDatabaseError,
   )
 }
+
+export type ChunkSegments = {
+  segmentRange: { from: number; to: number }
+  speaker: string | null
+  startMs: number | null
+  endMs: number | null
+}
+
+/** The utterance range of each given passage that covers part of a dialogue. */
+export const segmentsForChunks = (props: { tx: Transaction; chunkIds: readonly string[] }) =>
+  ResultAsync.fromPromise(
+    (async (): Promise<Map<string, ChunkSegments>> => {
+      const out = new Map<string, ChunkSegments>()
+      if (props.chunkIds.length === 0) {
+        return out
+      }
+      const rows = await props.tx
+        .select({
+          id: chunks.id,
+          segmentFrom: chunks.segmentFrom,
+          segmentTo: chunks.segmentTo,
+          startMs: chunks.startMs,
+          endMs: chunks.endMs,
+          speaker: chunks.speaker,
+        })
+        .from(chunks)
+        .where(and(inArray(chunks.id, [...props.chunkIds]), isNotNull(chunks.segmentFrom)))
+      for (const r of rows) {
+        if (r.segmentFrom !== null && r.segmentTo !== null) {
+          out.set(r.id, {
+            segmentRange: { from: r.segmentFrom, to: r.segmentTo },
+            speaker: r.speaker,
+            startMs: r.startMs,
+            endMs: r.endMs,
+          })
+        }
+      }
+      return out
+    })(),
+    mapDatabaseError,
+  )

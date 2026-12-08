@@ -25,6 +25,10 @@ import {
   withProfileDefaults,
 } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import {
+  pendingFieldsIn,
+  pendingFieldsMessage,
+} from "@agenticmind/shared/lib/knowledge/contract-pending"
+import {
   klAskGlobal,
   klAskGlobalInput,
   klGetMaterial,
@@ -49,6 +53,10 @@ import {
   klCompileSkillInput,
   klForget,
   klForgetInput,
+  klGetIngestionStatus,
+  klReadSource,
+  klSetSourceAvailability,
+  klUpsertSource,
   hitlGet,
   hitlGetInput,
   hitlRequest,
@@ -58,6 +66,12 @@ import {
   MCP_CONTRACT_VERSION,
 } from "@agenticmind/shared/lib/knowledge/mcp-tools"
 import { resolveRetrievalParams } from "@agenticmind/shared/lib/knowledge/retrieval-params"
+import {
+  klGetIngestionStatusInput,
+  klReadSourceInput,
+  klSetSourceAvailabilityInput,
+  klUpsertSourceInput,
+} from "@agenticmind/shared/lib/knowledge/source-contract"
 import { activeProfile } from "@agenticmind/shared/lib/profile"
 import { knowledgeFeatureSettings } from "@agenticmind/shared/settings/knowledge-feature-settings"
 import { mcpSettings } from "@agenticmind/shared/settings/mcp-settings"
@@ -66,7 +80,12 @@ import { timingSafeEqual } from "node:crypto"
 
 import type { McpLimits } from "@/mcp-limits"
 
-import { activeMcpLimits, mcpServerLimitOptions, withRequestBodyLimit } from "@/mcp-limits"
+import {
+  activeMcpLimits,
+  MCP_MAX_DURATION_SECONDS,
+  mcpServerLimitOptions,
+  withRequestBodyLimit,
+} from "@/mcp-limits"
 import { getDb } from "@/server/lib/database"
 import {
   getKnowledgeBlobStore,
@@ -191,6 +210,10 @@ const registerKlTool = <S extends z.ZodType>(
     const parsed = schema.safeParse(raw)
     if (!parsed.success) {
       return errorContent(`${name}: invalid arguments`)
+    }
+    const pending = pendingFieldsIn(name, parsed.data as Record<string, unknown>)
+    if (pending.length > 0) {
+      return errorContent(pendingFieldsMessage(name, pending))
     }
     return handle(parsed.data as z.infer<S>, extra)
   }) as never)
@@ -360,7 +383,7 @@ const buildHandler = (limits: McpLimits) =>
         server,
         "kl_ingest",
         "Ingest knowledge",
-        "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Optional `lifecycle` (active | deprecated | superseded | archived) and `trustTier` tag the source's trust so retrieval prefers current, higher-trust material. Optional `idempotencyKey` makes retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Later kl_ask_global / kl_search can cite it.",
+        "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Optional `lifecycle` (active | deprecated | superseded | archived) and `trustTier` tag the source's trust so retrieval prefers current, higher-trust material. Optional `idempotencyKey` makes retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Later kl_ask_global / kl_search can cite it. The result carries `status` and `jobId`: work that does not fit in the request (long card extraction) continues in a background job — poll kl_get_ingestion_status. Pass `async: true` to return at once, or `source` (sourceType + externalId) to make it idempotent through the kl_upsert_source path.",
         klIngestInput,
         async (args, extra) => {
           try {
@@ -390,6 +413,74 @@ const buildHandler = (limits: McpLimits) =>
 
       registerKlTool(
         server,
+        "kl_upsert_source",
+        "Upsert a source",
+        "Create or update a source by its external identity (sourceType + externalId within a connection) with a new revision — plain text or dialogue segments with speaker and timecodes. Idempotent: the same content answers 'unchanged', an older externalVersion 'stale'. An accepted revision is indexed in the background (poll kl_get_ingestion_status with the returned jobId) and becomes current once its passages are searchable. Only 'workspace' visibility is supported yet. Requires knowledge:write; the source's owner or knowledge:admin may update it.",
+        klUpsertSourceInput,
+        async (args, extra) => {
+          try {
+            return jsonContent(await runTenantScoped(extra, async (d) => klUpsertSource(d, args)))
+          } catch (error) {
+            return errorContent(error instanceof Error ? error.message : "kl_upsert_source failed")
+          }
+        },
+      )
+
+      registerKlTool(
+        server,
+        "kl_read_source",
+        "Read a source",
+        "Read the stored content of a source revision — the current one, or the exact revision an earlier citation names — whole or by segment range (dialogue) / character offset (text), capped by maxChars (default 20 000, at most 100 000) and paged with nextOffset. Returns the content hash so a quote can be checked against its revision, plus provenance and known limits. Not found and not permitted look the same. Requires knowledge:read.",
+        klReadSourceInput,
+        async (args, extra) => {
+          try {
+            return jsonContent(await runTenantScoped(extra, async (d) => klReadSource(d, args)))
+          } catch (error) {
+            return errorContent(error instanceof Error ? error.message : "kl_read_source failed")
+          }
+        },
+      )
+
+      registerKlTool(
+        server,
+        "kl_set_source_availability",
+        "Set source availability",
+        "Mark a source unavailable when its content disappeared at the provider (e.g. a file removed from a repository) without retracting it: it is kept but left out of search, answers, reads and counts until marked available again (or a changed revision becomes current). The source's owner with knowledge:write, or knowledge:admin; anything else answers not_found.",
+        klSetSourceAvailabilityInput,
+        async (args, extra) => {
+          try {
+            return jsonContent(
+              await runTenantScoped(extra, async (d) => klSetSourceAvailability(d, args)),
+            )
+          } catch (error) {
+            return errorContent(
+              error instanceof Error ? error.message : "kl_set_source_availability failed",
+            )
+          }
+        },
+      )
+
+      registerKlTool(
+        server,
+        "kl_get_ingestion_status",
+        "Ingestion status",
+        "Read a background indexing job by the jobId kl_ingest returned: status (queued, indexing, text_ready, ready, retry_wait, failed, superseded, retracted), attempts, card-extraction coverage and a safe error description. text_ready means the passages are searchable while cards are still being built. Another writer's job reads as not found. Requires knowledge:write.",
+        klGetIngestionStatusInput,
+        async (args, extra) => {
+          try {
+            return jsonContent(
+              await runTenantScoped(extra, async (d) => klGetIngestionStatus(d, args)),
+            )
+          } catch (error) {
+            return errorContent(
+              error instanceof Error ? error.message : "kl_get_ingestion_status failed",
+            )
+          }
+        },
+      )
+
+      registerKlTool(
+        server,
         "kl_compile_skill",
         "Compile skill",
         "Compile a reusable, fully-cited SKILL.md for a target behaviour from the knowledge base: retrieve the corpus slice, extract imperative directives + negative examples (each cited), then fail-closed on a structural gate AND a decorrelated L2 faithfulness judge (a different model family than the extractor) before persisting a versioned skill. Requires knowledge:write. Needs a distinct CHAT_JUDGE_MODEL — an unset one fails closed rather than judging with the same mind.",
@@ -407,7 +498,7 @@ const buildHandler = (limits: McpLimits) =>
         server,
         "kl_forget",
         "Forget knowledge",
-        "Permanently delete a material by its UUID and everything derived from it (chunks, cards, graph). The inverse of kl_ingest, for retraction / right-to-erasure. Requires the knowledge:admin scope.",
+        "Permanently delete a material by its UUID and everything derived from it (chunks, cards, graph). The inverse of kl_ingest, for retraction / right-to-erasure. To retract a source, pass its source UUID as `id`, or `sourceType` (+ `connectionId`) with its external ID as `id`, and a `reason`: it leaves answers at once, its revisions and derived data are purged in the background, and a later delivery does not bring it back. Requires the knowledge:admin scope.",
         klForgetInput,
         async (args, extra) => {
           try {
@@ -451,7 +542,7 @@ const buildHandler = (limits: McpLimits) =>
       // Empty basePath serves it at /mcp — the URL the README documents. (index.ts
       // Already routes /mcp here.)
       basePath: "",
-      maxDuration: 60,
+      maxDuration: MCP_MAX_DURATION_SECONDS,
     },
   )
 
