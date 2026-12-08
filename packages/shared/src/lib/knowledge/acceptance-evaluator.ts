@@ -138,7 +138,11 @@ export const admitCards = (
  */
 export const evaluateAcceptance = (
   cards: CardInput[],
-  options: { failClosed?: boolean } = {},
+  options: {
+    failClosed?: boolean
+    /** Guard flags the gateway returned (card bodies are document excerpts). */
+    onGuardFlags?: (flags: string[]) => void
+  } = {},
 ): ResultAsync<CardInput[], AcceptanceError> => {
   if (cards.length === 0) {
     return okAsync<CardInput[], AcceptanceError>([])
@@ -155,6 +159,9 @@ export const evaluateAcceptance = (
         user: buildAcceptanceUser(cards),
         schema: acceptanceResponseSchema,
         purpose: "knowledge acceptance",
+        // The cards are excerpts of the document, judged as data.
+        documentInput: true,
+        ...(options.onGuardFlags === undefined ? {} : { onGuardFlags: options.onGuardFlags }),
       })
       .map((raw) => applyAcceptance(cards, raw.verdicts, options))
       .mapErr((e): AcceptanceError => {

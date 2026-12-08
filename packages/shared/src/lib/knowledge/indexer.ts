@@ -15,6 +15,7 @@ import type { Transaction } from "@agenticmind/shared/database/client"
 import type { CardInput } from "@agenticmind/shared/database/query/knowledge/cards"
 import type { TabularSchema } from "@agenticmind/shared/lib/knowledge/cards-tabular"
 import type { DialogueSegment } from "@agenticmind/shared/lib/knowledge/chunker"
+import type { DocumentGuardFlagSet } from "@agenticmind/shared/lib/knowledge/document-guard-flags"
 import type { Table } from "@agenticmind/shared/lib/knowledge/extract-tabular"
 
 import { upsertCards } from "@agenticmind/shared/database/query/knowledge/cards"
@@ -30,6 +31,8 @@ import {
 } from "@agenticmind/shared/lib/knowledge/cards-extractor"
 import { extractFromTables } from "@agenticmind/shared/lib/knowledge/cards-tabular"
 import { approxTokens, splitSegments, splitText } from "@agenticmind/shared/lib/knowledge/chunker"
+import { recordDocumentGuardFlagSets } from "@agenticmind/shared/lib/knowledge/document-guard-flags"
+import { makeFlagCollector } from "@agenticmind/shared/lib/knowledge/document-input"
 import {
   embedKnowledgeBatch,
   KNOWLEDGE_EMBEDDING_MODEL,
@@ -79,9 +82,14 @@ export type CardCoverage = {
   failedWindows: number
 }
 
+/**
+ * `guardFlags`: what the gateway flagged on the model calls of this document
+ * (AgenticGateway ADR-0005). Computed without a database, so the caller hands
+ * them to persistCardItems (or recordDocumentGuardFlagSets) in its transaction.
+ */
 export type CardItemsResult =
-  | { ok: true; items: CardItem[]; coverage?: CardCoverage }
-  | { ok: false; reason: string; coverage?: CardCoverage }
+  | { ok: true; items: CardItem[]; coverage?: CardCoverage; guardFlags?: DocumentGuardFlagSet[] }
+  | { ok: false; reason: string; coverage?: CardCoverage; guardFlags?: DocumentGuardFlagSet[] }
 
 /** Largest window the extractor reads in one call (below CARDS_MAX_BODY_CHARS). */
 export const CARD_WINDOW_CHARS = 14_000
@@ -182,20 +190,29 @@ export type ComputeCardItemsProps = {
  */
 export const computeCardItems = async (props: ComputeCardItemsProps): Promise<CardItemsResult> => {
   const { material, extras, cardsEnabled, body } = props
+  // Both steps send the document as data (x-agw-input: document); what the
+  // gateway flagged rides back in the result for the storing transaction.
+  const extractFlags = makeFlagCollector()
+  const acceptFlags = makeFlagCollector()
+  const guardFlags = (): DocumentGuardFlagSet[] =>
+    [
+      { tool: "cards_extract", flags: extractFlags.flags() },
+      { tool: "cards_accept", flags: acceptFlags.flags() },
+    ].filter((set) => set.flags.length > 0)
   let items: CardInput[] = []
   let coverage: CardCoverage | undefined
   if (extras?.schema !== undefined && extras.tables !== undefined && extras.tables.length > 0) {
     items = extractFromTables(extras.tables, extras.schema)
   } else if (cardsEnabled === true) {
-    const windowed = await extractWindows(props, body)
+    const windowed = await extractWindows(props, body, extractFlags.add)
     coverage = windowed.coverage
     if (!windowed.ok) {
-      return { ok: false, reason: windowed.reason, coverage }
+      return { ok: false, reason: windowed.reason, coverage, guardFlags: guardFlags() }
     }
     items = windowed.items
   }
   if (items.length === 0) {
-    return { ok: true, items: [], coverage }
+    return { ok: true, items: [], coverage, guardFlags: guardFlags() }
   }
 
   // Acceptance gate (KU contract, 2nd stage): drop rejected noise + status-tag
@@ -204,7 +221,7 @@ export const computeCardItems = async (props: ComputeCardItemsProps): Promise<Ca
   // them as candidates with the failure recorded.
   if (props.acceptanceEvaluator === true) {
     const failClosed = props.acceptanceFailClosed ?? isStrict(activeProfile())
-    const judged = await evaluateAcceptance(items, { failClosed })
+    const judged = await evaluateAcceptance(items, { failClosed, onGuardFlags: acceptFlags.add })
     if (judged.isErr()) {
       console.warn(
         `index: acceptance evaluator failed for ${material.id}: ${judged.error.message}${failClosed ? " (cards kept as candidates)" : ""}`,
@@ -212,7 +229,7 @@ export const computeCardItems = async (props: ComputeCardItemsProps): Promise<Ca
     }
     items = admitCards(items, judged, { failClosed })
     if (items.length === 0) {
-      return { ok: true, items: [], coverage }
+      return { ok: true, items: [], coverage, guardFlags: guardFlags() }
     }
   }
 
@@ -225,6 +242,7 @@ export const computeCardItems = async (props: ComputeCardItemsProps): Promise<Ca
   return {
     ok: true,
     coverage,
+    guardFlags: guardFlags(),
     items: items.map((c, k) =>
       vectors !== null && vectors[k] !== undefined
         ? { ...c, embedding: vectors[k], embeddingModel: KNOWLEDGE_EMBEDDING_MODEL }
@@ -251,6 +269,7 @@ const shiftSpan = (v: number | null | undefined, by: number): number | null | un
 const extractWindows = async (
   props: ComputeCardItemsProps,
   body: string,
+  onGuardFlags: (flags: string[]) => void,
 ): Promise<WindowedCards> => {
   const extract = props.extract ?? extractCards
   const windows = cardWindows(body)
@@ -262,6 +281,7 @@ const extractWindows = async (
       materialTitle: props.material.title,
       body: w.text,
       abortSignal: props.abortSignal,
+      onGuardFlags,
     })
     if (extracted.isErr()) {
       failures.push(extracted.error.message)
@@ -309,12 +329,24 @@ const extractWindows = async (
   return { ok: true, items, coverage }
 }
 
-/** Replaces a material's cards with `items` (idempotent per material). */
+/**
+ * Replaces a material's cards with `items` (idempotent per material), and first
+ * records what the gateway flagged while they were computed (`guard`: the body
+ * computeCardItems read and its `guardFlags`) — also when no card survived.
+ * `guard` is required so that no caller can store cards and drop the flags.
+ */
 export const persistCardItems = async (
   tx: Transaction,
   material: { id: string; ftsConfig?: string },
   items: CardItem[],
+  guard: { body: string; sets: readonly DocumentGuardFlagSet[] | undefined },
 ): Promise<void> => {
+  await recordDocumentGuardFlagSets({
+    tx,
+    materialId: material.id,
+    body: guard.body,
+    sets: guard.sets ?? [],
+  })
   if (items.length === 0) {
     return
   }
@@ -338,10 +370,16 @@ const runCardExtraction = async (props: IndexMaterialProps, body: string): Promi
   try {
     const computed = await computeCardItems({ ...props, body, acceptPartial: true })
     if (!computed.ok) {
+      await recordDocumentGuardFlagSets({
+        tx,
+        materialId: material.id,
+        body,
+        sets: computed.guardFlags ?? [],
+      })
       console.warn(`index: cards extract failed for ${material.id}: ${computed.reason}`)
       return
     }
-    await persistCardItems(tx, material, computed.items)
+    await persistCardItems(tx, material, computed.items, { body, sets: computed.guardFlags })
   } catch (error) {
     console.warn(`index: card extraction crashed for ${material.id}: ${String(error)}`)
   }

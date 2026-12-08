@@ -38,6 +38,8 @@ import {
   updateMaterialStatus,
 } from "@agenticmind/shared/database/query/knowledge/materials"
 import { isSupportedLanguage } from "@agenticmind/shared/database/schema/knowledge/_config"
+import { recordDocumentGuardFlags } from "@agenticmind/shared/lib/knowledge/document-guard-flags"
+import { makeFlagCollector } from "@agenticmind/shared/lib/knowledge/document-input"
 import { extractGraph } from "@agenticmind/shared/lib/knowledge/graphrag-extractor"
 import {
   computeCardItems,
@@ -291,10 +293,19 @@ const ingestInline = async (props: IngestTextProps, ftsConfig: string): Promise<
   let entities = 0
   let relations = 0
   if (props.graphragEnabled === true && props.graph !== undefined) {
+    const graphFlags = makeFlagCollector()
     const g = await extractGraph({
       materialId: material.id,
       materialTitle: material.title,
       body: props.text,
+      onGuardFlags: graphFlags.add,
+    })
+    await recordDocumentGuardFlags({
+      tx: props.tx,
+      materialId: material.id,
+      tool: "graphrag_extract",
+      body: props.text,
+      flags: graphFlags.flags(),
     })
     if (g.isOk()) {
       const up = await props.graph.upsertExtraction(g.value)
@@ -466,7 +477,10 @@ const ingestWithBudget = async (
     if (computed.timedOut || !computed.value.ok) {
       return handOff("cards", "text_ready", chunkCount)
     }
-    await persistCardItems(props.tx, material, computed.value.items)
+    await persistCardItems(props.tx, material, computed.value.items, {
+      body: prepared.value.body,
+      sets: computed.value.guardFlags,
+    })
   }
 
   let entities = 0
@@ -475,15 +489,28 @@ const ingestWithBudget = async (
     if (Date.now() >= deadlineAt) {
       return handOff("graph", "text_ready", chunkCount)
     }
+    const graphFlags = makeFlagCollector()
     const g = await raceDeadline(
       Promise.resolve(
-        extractGraph({ materialId: material.id, materialTitle: material.title, body: props.text }),
+        extractGraph({
+          materialId: material.id,
+          materialTitle: material.title,
+          body: props.text,
+          onGuardFlags: graphFlags.add,
+        }),
       ),
       deadlineAt,
     )
     if (g.timedOut || g.value.isErr()) {
       return handOff("graph", "text_ready", chunkCount)
     }
+    await recordDocumentGuardFlags({
+      tx: props.tx,
+      materialId: material.id,
+      tool: "graphrag_extract",
+      body: props.text,
+      flags: graphFlags.flags(),
+    })
     const up = await props.graph.upsertExtraction(g.value.value)
     if (up.isErr()) {
       return handOff("graph", "text_ready", chunkCount)

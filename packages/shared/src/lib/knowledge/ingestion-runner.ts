@@ -53,6 +53,11 @@ import {
   scrubRetractedSource,
   switchCurrentRevision,
 } from "@agenticmind/shared/database/query/knowledge/sources"
+import {
+  recordDocumentGuardFlags,
+  recordDocumentGuardFlagSets,
+} from "@agenticmind/shared/lib/knowledge/document-guard-flags"
+import { makeFlagCollector } from "@agenticmind/shared/lib/knowledge/document-input"
 import { extractGraph } from "@agenticmind/shared/lib/knowledge/graphrag-extractor"
 import { createPostgresGraphStore } from "@agenticmind/shared/lib/knowledge/graphrag-postgres"
 import {
@@ -300,10 +305,19 @@ const runStage = async (
       acceptPartial: true,
     })
     if (!computed.ok) {
+      // The attempt is retried, but what the gateway flagged on it is a fact now.
+      await withTenant(deps.db, job.tenantId, async (tx) =>
+        recordDocumentGuardFlagSets({
+          tx,
+          materialId: material.id,
+          body,
+          sets: computed.guardFlags ?? [],
+        }),
+      )
       throw new StageError("cards_failed", true, computed.reason)
     }
     await withTenant(deps.db, job.tenantId, async (tx) =>
-      persistCardItems(tx, material, computed.items),
+      persistCardItems(tx, material, computed.items, { body, sets: computed.guardFlags }),
     )
     const coverage = computed.coverage ?? {
       processedChars: totalChars,
@@ -324,16 +338,25 @@ const runStage = async (
 
   if (stage === "graph") {
     const extract = deps.extractGraph ?? extractGraph
+    const graphFlags = makeFlagCollector()
     const g = await extract({
       materialId: material.id,
       materialTitle: material.title,
       body: payload.text,
+      onGuardFlags: graphFlags.add,
     })
     if (g.isErr()) {
       throw new StageError("graph_failed", true, g.error.message)
     }
     const storeFor = deps.graphStoreFor ?? createPostgresGraphStore
     await withTenant(deps.db, job.tenantId, async (tx) => {
+      await recordDocumentGuardFlags({
+        tx,
+        materialId: material.id,
+        tool: "graphrag_extract",
+        body: payload.text,
+        flags: graphFlags.flags(),
+      })
       const up = await storeFor(tx).upsertExtraction(g.value)
       if (up.isErr()) {
         throw new StageError("graph_failed", true, up.error.message)
