@@ -1,14 +1,15 @@
 /**
  * Retraction and availability of sources (contract 1.12.0).
  *
- * Retraction (kl_forget by source): the tombstone is set at once, so the
- * source leaves search, answers, reads and counts in the same transaction
- * (retrievable.ts). A background purge job then removes its revisions and
- * everything derived from them; the worker runs it within seconds, and its
- * retries keep it far inside the 24-hour bound. The tombstoned row stays, with
- * its descriptive fields scrubbed, so a later delivery of the same identity
- * answers `retracted` instead of bringing the source back — only an admin's
- * `allowResurrect` does.
+ * Retraction (kl_forget by source): the tombstone is set and the source's
+ * revisions and everything derived from them are erased in the same
+ * transaction, under the source's row lock. Erasure therefore does not depend
+ * on a worker serving the tenant, and no revision can slip past it: a delivery
+ * that committed before the lock is erased with the rest, one that waits for
+ * the lock sees the tombstone. The tombstoned row stays, with its descriptive
+ * fields scrubbed, so a later delivery of the same identity answers
+ * `retracted` instead of bringing the source back — only an admin's
+ * `allowResurrect` does, as a new revision.
  *
  * Availability: a source whose content left the provider is kept but not
  * answered until marked available again or a new revision becomes current.
@@ -20,12 +21,13 @@ import type { Transaction } from "@agenticmind/shared/database/client"
 import type { SourceIdentity } from "@agenticmind/shared/database/query/knowledge/sources"
 import type { Result } from "neverthrow"
 
-import { insertIngestionJob } from "@agenticmind/shared/database/query/knowledge/ingestion-jobs"
 import {
   bumpCorpusRevision,
   lockSourceById,
   lockSourceByIdentity,
+  purgeRetractedSource,
   recordSourceEvent,
+  scrubRetractedSource,
   setAvailability,
   setTombstone,
 } from "@agenticmind/shared/database/query/knowledge/sources"
@@ -48,7 +50,7 @@ export type LifecycleDeps = {
 
 export type RetractResult =
   | { found: false }
-  | { found: true; sourceId: string; tombstonedAt: string; purgeJobId: string | null }
+  | { found: true; sourceId: string; tombstonedAt: string }
 
 /**
  * Retracts the source named by `identity`, or by `sourceId`. Idempotent: a
@@ -75,7 +77,6 @@ export const retractSource = async (
       found: true,
       sourceId: source.id,
       tombstonedAt: source.tombstonedAt.toISOString(),
-      purgeJobId: null,
     }
   }
   const tombstonedAt = unwrap(await setTombstone({ tx, id: source.id, tombstoned: true, reason }))
@@ -91,27 +92,21 @@ export const retractSource = async (
       reason,
     }),
   )
-  unwrap(await bumpCorpusRevision({ tx }))
-  const job = unwrap(
-    await insertIngestionJob({
+  // Erase now, still under the lock: every revision of the source, whatever its
+  // acceptance time, with its passages, cards, graph mentions, jobs and cached answers.
+  const purged = unwrap(await purgeRetractedSource({ tx, sourceId: source.id }))
+  unwrap(await scrubRetractedSource({ tx, id: source.id }))
+  unwrap(
+    await recordSourceEvent({
       tx,
-      job: {
-        kind: "purge_source",
-        materialId: null,
-        sourceId: source.id,
-        createdBy: deps.actorUuid,
-        stage: "index",
-        status: "queued",
-        payload: { before: tombstonedAt.toISOString() },
-      },
+      sourceId: source.id,
+      kind: "purged",
+      actor: deps.actorUuid,
+      reason: `${purged.materials} revision material(s) removed`,
     }),
   )
-  return {
-    found: true,
-    sourceId: source.id,
-    tombstonedAt: tombstonedAt.toISOString(),
-    purgeJobId: job?.id ?? null,
-  }
+  unwrap(await bumpCorpusRevision({ tx }))
+  return { found: true, sourceId: source.id, tombstonedAt: tombstonedAt.toISOString() }
 }
 
 /** Clears a tombstone for an admin's `allowResurrect`, recorded with the actor. */

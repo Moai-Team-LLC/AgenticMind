@@ -336,6 +336,6 @@ export const klForgetSourceOutput = z.object({
   retracted: z.boolean(),
   sourceId: z.uuid().optional(),
   tombstonedAt: z.string().optional(),
-  /** The background job that removes revisions and derived data (≤ 24 h). */
+  /** Reserved; never set. Retraction erases revisions and derived data in the same call. */
   purgeJobId: z.uuid().optional(),
 })

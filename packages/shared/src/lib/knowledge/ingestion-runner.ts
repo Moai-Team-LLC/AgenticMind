@@ -381,7 +381,10 @@ const settleFailure = async (
   )
 }
 
-/** Removes a retracted source's revisions and derived data (source-lifecycle.ts). */
+/**
+ * Drains a purge job queued by an earlier build of this branch. Retraction now
+ * erases in its own transaction (source-lifecycle.ts) and queues no job.
+ */
 const runPurge = async (deps: IngestionRunnerDeps, job: IngestionJobSelect): Promise<void> => {
   const sourceId = job.sourceId
   const before = (job.payload as { before?: unknown } | null)?.before

@@ -183,11 +183,13 @@ not permitted source all answer `{ found: false }`.
 `kl_forget({ id })` with a material UUID deletes that material as before. To
 retract a source, pass its source UUID as `id`, or pass `sourceType` (+
 `connectionId`) with the external ID as `id`; `reason` goes to the audit trail. A
-retracted source leaves search, answers, reads and counts at once; its revisions,
-passages, cards, graph mentions and cached answers are purged by a background job
-within 24 hours (`purgeJobId`). Delivering the same source again answers
-`retracted` and does not bring it back. A material that belongs to a source
-revision is not forgotten on its own: retract the source.
+retracted source leaves search, answers, reads and counts at once, and its
+revisions, passages, cards, graph mentions and cached answers are erased in the
+same call — erasure does not wait for, or depend on, a background worker
+(`purgeJobId` is reserved and not set). Delivering the same source again answers
+`retracted` and does not bring it back; an admin's `allowResurrect` stores the
+delivery as a new revision. A material that belongs to a source revision is not
+forgotten on its own: retract the source.
 
 ### `kl_set_source_availability`
 

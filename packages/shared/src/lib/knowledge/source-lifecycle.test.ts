@@ -15,15 +15,15 @@ import { klForget, klSetSourceAvailability } from "@agenticmind/shared/lib/knowl
 import { klForgetSourceOutput } from "@agenticmind/shared/lib/knowledge/source-contract"
 import { SourceInputError, upsertSource } from "@agenticmind/shared/lib/knowledge/source-upsert"
 import { sql } from "drizzle-orm"
-import { okAsync } from "neverthrow"
+import { okAsync, ResultAsync } from "neverthrow"
 import { randomUUID } from "node:crypto"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 /**
  * Retraction and availability (contract 1.12.0) against a real Postgres: a
- * retracted source leaves answers at once, the purge removes what it left, a
- * repeated delivery does not bring it back, and an unavailable source is kept
- * but not answered.
+ * retracted source leaves answers and is erased in the same call — no worker
+ * involved — a repeated delivery does not bring it back, and an unavailable
+ * source is kept but not answered.
  */
 
 const DB_URL = process.env.DATABASE_URL ?? ""
@@ -140,7 +140,29 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
     await (db as unknown as { $client: { end: () => Promise<void> } }).$client.end()
   })
 
-  it("retraction hides a source at once, and the purge removes what it left", async () => {
+  const leftOf = async (sourceId: string, materials: readonly string[]) => {
+    const list = sql.join(
+      materials.map((m) => sql`${m}::uuid`),
+      sql`, `,
+    )
+    const [left] = await rows<{
+      revisions: number
+      materials: number
+      chunks: number
+      cards: number
+      jobs: number
+    }>(sql`
+      select
+        (select count(*)::int from source_revisions where source_id = ${sourceId}::uuid) as revisions,
+        (select count(*)::int from materials where id in (${list})) as materials,
+        (select count(*)::int from chunks where material_id in (${list})) as chunks,
+        (select count(*)::int from knowledge_cards where material_id in (${list})) as cards,
+        (select count(*)::int from ingestion_jobs where source_id = ${sourceId}::uuid) as jobs
+    `)
+    return left
+  }
+
+  it("retraction hides a source and erases what it left in the same call", async () => {
     const id = identity()
     const v1 = await indexed(id, "first take")
     const sourceId = v1.sourceId ?? ""
@@ -160,31 +182,47 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
     )
     expect(klForgetSourceOutput.parse(out)).toEqual(out)
     expect(out).toMatchObject({ id: id.externalId, retracted: true, sourceId })
-    // Out of every answer in the same transaction, before any purge ran.
+    expect(out).not.toHaveProperty("purgeJobId")
     expect(await visible([m1 ?? "", m2 ?? ""])).toEqual([])
     expect((await inTenant(async (tx) => getCorpusRevision({ tx })))._unsafeUnwrap()).toBe(
       corpusBefore + 1,
     )
-
-    await run()
-    const left = await rows<{
-      revisions: number
-      materials: number
-      chunks: number
-      cards: number
-    }>(sql`
-      select
-        (select count(*)::int from source_revisions where source_id = ${sourceId}::uuid) as revisions,
-        (select count(*)::int from materials where id in (${m1}::uuid, ${m2}::uuid)) as materials,
-        (select count(*)::int from chunks where material_id in (${m1}::uuid, ${m2}::uuid)) as chunks,
-        (select count(*)::int from knowledge_cards where material_id in (${m1}::uuid, ${m2}::uuid)) as cards
-    `)
-    expect(left[0]).toEqual({ revisions: 0, materials: 0, chunks: 0, cards: 0 })
+    // Erased by the call itself: no worker tick ran, and no job is left to run.
+    expect(await leftOf(sourceId, [m1 ?? "", m2 ?? ""])).toEqual({
+      revisions: 0,
+      materials: 0,
+      chunks: 0,
+      cards: 0,
+      jobs: 0,
+    })
     const source = await rows<{ title: string; tombstoned: boolean; reason: string }>(
       sql`select title, tombstoned_at is not null as tombstoned, tombstone_reason as reason from knowledge_sources where id = ${sourceId}::uuid`,
     )
     expect(source[0]).toEqual({ title: "[retracted]", tombstoned: true, reason: "erasure request" })
-    expect(await events(sourceId)).toEqual(["retracted", "purged"])
+    // One transaction, one timestamp: the helper orders the two events by kind.
+    expect(await events(sourceId)).toEqual(["purged", "retracted"])
+  })
+
+  it("a revision that committed while the retraction waited for the lock is erased too", async () => {
+    const id = identity()
+    const v1 = await indexed(id, "first take")
+    const sourceId = v1.sourceId ?? ""
+    const late = `${WORD} late personal data ${randomUUID()}`
+    // The retraction's transaction is open (its now() is fixed) when another
+    // connection commits a new revision; only then does the retraction lock the source.
+    await inTenant(async (tx) => {
+      await tx.execute(sql`select now()`)
+      const up = await upsert({ source: id, revision: { text: late } })
+      expect(up.outcome).toBe("accepted")
+      return klForget(deps(tx), { id: sourceId, reason: "erasure request" })
+    })
+    const [left] = await rows<{ revisions: number; late: number; jobs: number }>(sql`
+      select
+        (select count(*)::int from source_revisions where source_id = ${sourceId}::uuid) as revisions,
+        (select count(*)::int from source_revisions where content_text = ${late}) as late,
+        (select count(*)::int from ingestion_jobs where source_id = ${sourceId}::uuid) as jobs
+    `)
+    expect(left).toEqual({ revisions: 0, late: 0, jobs: 0 })
   })
 
   it("a repeated delivery does not bring a retracted source back; an admin's allowResurrect does", async () => {
@@ -212,7 +250,7 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
     expect(await events(sourceId)).toContain("resurrected")
   })
 
-  it("bringing a source back before the purge ran keeps only the new revision", async () => {
+  it("bringing a source back keeps only the new revision", async () => {
     const id = identity()
     const v1 = await indexed(id, "old words")
     const sourceId = v1.sourceId ?? ""
@@ -232,27 +270,68 @@ describe.skipIf(DB_URL === "")("source retraction and availability (real Postgre
     expect(await visible(now)).toHaveLength(1)
   })
 
-  it("a revision indexed after its source was retracted is not published", async () => {
+  it("bringing a source back with the same text stores it again", async () => {
+    const id = identity()
+    const text = `${WORD} same words ${randomUUID()}`
+    const v1 = await upsert({ source: id, revision: { text } })
+    await run()
+    const sourceId = v1.sourceId ?? ""
+    await inTenant(async (tx) => klForget(deps(tx), { id: sourceId }))
+    const back = await upsert(
+      { source: id, revision: { text }, allowResurrect: true },
+      ACTOR,
+      ADMIN,
+    )
+    // Not "unchanged": the retracted revision is gone, so this delivery is a new one.
+    expect(back.outcome).toBe("accepted")
+    await run()
+    await run()
+    const now = await materialsOf(sourceId)
+    expect(now).toHaveLength(1)
+    expect(await visible(now)).toHaveLength(1)
+  })
+
+  it("a revision being indexed when its source is retracted is not published", async () => {
     const id = identity()
     const v1 = await upsert({ source: id, revision: { text: `${WORD} pending` } })
     if (v1.outcome !== "accepted") {
       throw new Error("expected accepted")
     }
-    const out = await inTenant(async (tx) => klForget(deps(tx), { id: v1.sourceId }))
-    expect(out).toMatchObject({ retracted: true })
-    // Hold the purge so the indexing job finishes first.
-    await db.execute(
-      sql`update ingestion_jobs set next_attempt_at = now() + interval '1 hour' where kind = 'purge_source' and source_id = ${v1.sourceId}::uuid`,
+    // The worker has claimed the job and is embedding when the retraction commits.
+    let retracted = false
+    const embedThenRetract = (texts: string[]) => {
+      const vectors = texts.map(() => unit)
+      return okAsync(vectors).andThen((v) =>
+        ResultAsync.fromSafePromise(
+          inTenant(async (tx) => klForget(deps(tx), { id: v1.sourceId })).then(() => {
+            retracted = true
+            return v
+          }),
+        ),
+      )
+    }
+    const warn = console.warn
+    console.warn = () => undefined
+    try {
+      await runIngestionTick(
+        { db, workerId: `test-${randomUUID()}`, tenants: [TENANT], embed: embedThenRetract },
+        50,
+      )
+    } finally {
+      console.warn = warn
+    }
+    expect(retracted).toBe(true)
+    expect(await leftOf(v1.sourceId, [v1.materialId ?? ""])).toEqual({
+      revisions: 0,
+      materials: 0,
+      chunks: 0,
+      cards: 0,
+      jobs: 0,
+    })
+    const current = await rows<{ current: string | null; tombstoned: boolean }>(
+      sql`select current_revision_id as current, tombstoned_at is not null as tombstoned from knowledge_sources where id = ${v1.sourceId}::uuid`,
     )
-    await run()
-    const job = await rows<{ status: string }>(
-      sql`select status from ingestion_jobs where id = ${v1.jobId}::uuid`,
-    )
-    expect(job[0]?.status).toBe("retracted")
-    const current = await rows<{ current: string | null }>(
-      sql`select current_revision_id as current from knowledge_sources where id = ${v1.sourceId}::uuid`,
-    )
-    expect(current[0]?.current).toBeNull()
+    expect(current[0]).toEqual({ current: null, tombstoned: true })
   })
 
   it("retraction is idempotent; an unknown source is not retracted", async () => {

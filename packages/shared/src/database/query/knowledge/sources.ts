@@ -394,20 +394,25 @@ export const setAvailability = (props: {
   )
 
 /**
- * Removes what a retracted source left: its revisions accepted at or before
- * `before`, their materials (passages, cards, graph mentions and jobs go with
- * them), cached answers that cited them, and graph entities nothing mentions
- * any more. A revision accepted after `before` (the source was brought back)
- * is kept. Run inside the source's tenant.
+ * Removes what a retracted source left: its revisions, their materials
+ * (passages, cards, graph mentions and jobs go with them), cached answers that
+ * cited them, and graph entities nothing mentions any more. Retraction calls it
+ * in its own transaction under the source lock, without `before`: every
+ * revision goes. `before` keeps revisions accepted after it — only a purge job
+ * queued by an earlier version of the server passes it. Run inside the
+ * source's tenant.
  */
-export const purgeRetractedSource = (props: { tx: Transaction; sourceId: string; before: Date }) =>
+export const purgeRetractedSource = (props: { tx: Transaction; sourceId: string; before?: Date }) =>
   ResultAsync.fromPromise(
     (async () => {
-      const before = props.before.toISOString()
+      const cutoff =
+        props.before === undefined
+          ? sql``
+          : sql`and created_at <= ${props.before.toISOString()}::timestamptz`
       const res = await props.tx.execute(sql`
         select material_id::text as id from source_revisions
         where source_id = ${props.sourceId}::uuid
-          and created_at <= ${before}::timestamptz
+          ${cutoff}
           and material_id is not null
       `)
       const materialIds = (res.rows as { id: string }[]).map((r) => r.id)
@@ -423,7 +428,7 @@ export const purgeRetractedSource = (props: { tx: Transaction; sourceId: string;
       }
       await props.tx.execute(sql`
         delete from source_revisions
-        where source_id = ${props.sourceId}::uuid and created_at <= ${before}::timestamptz
+        where source_id = ${props.sourceId}::uuid ${cutoff}
       `)
       await props.tx.execute(sql`
         delete from kg_entities e
