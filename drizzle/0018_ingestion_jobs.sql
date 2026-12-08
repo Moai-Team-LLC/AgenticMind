@@ -28,8 +28,7 @@ ALTER TABLE "ingestion_jobs" ADD CONSTRAINT "ingestion_jobs_material_id_material
 CREATE INDEX "ingestion_jobs_claim_idx" ON "ingestion_jobs" USING btree ("status","next_attempt_at");--> statement-breakpoint
 CREATE INDEX "ingestion_jobs_material_idx" ON "ingestion_jobs" USING btree ("material_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "ingestion_jobs_tenant_dedupe_uidx" ON "ingestion_jobs" USING btree ("tenant_id","dedupe_key") WHERE "ingestion_jobs"."dedupe_key" IS NOT NULL;--> statement-breakpoint
--- Tenant isolation for the app role. Enabled, not forced: the worker connects as
--- the table owner to claim jobs of every tenant, then runs each stage under the
--- job's tenant, where the forced policies on materials/chunks/cards apply.
+-- Tenant isolation. Forced in 0023: the worker claims and runs every job under
+-- the job's tenant (withTenant), so nothing needs the owner to see all tenants.
 ALTER TABLE "ingestion_jobs" ENABLE ROW LEVEL SECURITY;--> statement-breakpoint
 CREATE POLICY "tenant_isolation" ON "ingestion_jobs" USING ("tenant_id" = coalesce(current_setting('app.current_tenant', true), '00000000-0000-0000-0000-000000000000')::uuid) WITH CHECK ("tenant_id" = coalesce(current_setting('app.current_tenant', true), '00000000-0000-0000-0000-000000000000')::uuid);
