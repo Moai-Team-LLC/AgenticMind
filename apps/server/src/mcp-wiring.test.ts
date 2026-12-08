@@ -1,6 +1,8 @@
 // oxlint-disable node/no-process-env -- builds the child process environment
 import type { ChildProcess } from "node:child_process"
 
+import { PENDING_TOOLS } from "@agenticmind/shared/lib/knowledge/contract-pending"
+import { KNOWLEDGE_MCP_TOOLS } from "@agenticmind/shared/lib/knowledge/mcp-tools"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { fileURLToPath } from "node:url"
@@ -16,8 +18,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 const SERVER_DIR = fileURLToPath(new URL("../", import.meta.url))
 const KEY = "wiring-test-key-0123456789abcdef"
-const PORT = 41_000 + Math.floor(Math.random() * 900)
-const URL_MCP = `http://127.0.0.1:${PORT}/mcp`
+// The OS picks the port (PORT=0); the server reports it in its listening line.
+let URL_MCP = ""
 
 let child: ChildProcess
 let output = ""
@@ -34,7 +36,7 @@ beforeAll(async () => {
       MCP_API_KEY: KEY,
       MCP_MAX_REQUEST_BODY_BYTES: "4096",
       MCP_MAX_TOOL_INPUT_ELEMENTS: "100",
-      PORT: String(PORT),
+      PORT: "0",
     },
   })
   const listening = new Promise<void>((resolve, reject) => {
@@ -43,7 +45,9 @@ beforeAll(async () => {
     }, 30_000)
     const onData = (chunk: Buffer): void => {
       output += chunk.toString()
-      if (output.includes("listening on")) {
+      const bound = /listening on :(\d+)/u.exec(output)
+      if (bound !== null) {
+        URL_MCP = `http://127.0.0.1:${bound[1]}/mcp`
         clearTimeout(timer)
         resolve()
       }
@@ -126,5 +130,29 @@ describe("MCP input limits, as the server wires them", () => {
     expect(res.status).toBe(200)
     const names = ((await resultOf(res)).tools ?? []).map((t) => t.name)
     expect(names, `tools: ${names.join(", ")}`).toContain("kl_search")
+  })
+})
+
+describe("the served tool set follows the contract", () => {
+  it("lists every contract tool except the pending ones (and the graph tool, off here)", async () => {
+    const res = await rpc(call(5, "tools/list", {}), true)
+    const served = ((await resultOf(res)).tools ?? []).map((t) => t.name).toSorted()
+    const expected = KNOWLEDGE_MCP_TOOLS.map((t) => t.name)
+      .filter((n) => n !== "kl_graph_neighbors" && !PENDING_TOOLS.includes(n))
+      .toSorted()
+    expect(expected.length).toBeGreaterThan(0)
+    expect(served).toEqual(expected)
+  })
+
+  it("serves every field of contract 1.12.0: none is refused as pending", async () => {
+    const res = await rpc(
+      call(6, "tools/call", { name: "kl_search", arguments: { q: "x", mode: "history" } }),
+      true,
+    )
+    const result = await resultOf(res)
+    // No embedder or database here, so the call fails further in — but not as pending.
+    const text = result.content?.[0]?.text ?? ""
+    expect(text.length, "the call produced an answer").toBeGreaterThan(0)
+    expect(text).not.toContain("not supported by this server yet")
   })
 })

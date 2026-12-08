@@ -495,6 +495,52 @@ describe.skipIf(DB_URL === "")("tenant isolation through the MCP handler (runtim
     const forgetMaterial = await call(tokens.A, "kl_forget", { id: material.materialId })
     expect(forgetMaterial.isError, forgetMaterial.text).toBe(false)
 
+    // Sources (1.12): A registers one. B — same principal, knowledge:admin as well —
+    // sees neither the source, its revision text, its job, nor its identity.
+    const identity = { sourceType: "meeting", externalId: `iso-${TAG}` }
+    const upsertA = await call(tokens.A, "kl_upsert_source", {
+      source: { ...identity, title: `isolation source ${TAG}` },
+      revision: { text: `Источник Zephyr ${TAG}. ${CANARY_TEXT}` },
+    })
+    expect(upsertA.isError, upsertA.text).toBe(false)
+    const upserted = upsertA.json as {
+      outcome: string
+      sourceId: string
+      revisionId: string
+      jobId: string
+    }
+    expect(upserted.outcome, upsertA.text).toBe("accepted")
+    const statusA = await call(tokens.A, "kl_get_ingestion_status", { jobId: upserted.jobId })
+    expect(statusA.json, statusA.text).toMatchObject({
+      found: true,
+      jobId: upserted.jobId,
+      sourceId: upserted.sourceId,
+    })
+    // No worker runs here, so the revision is not current yet: read it by id.
+    const revisionRef = { sourceId: upserted.sourceId, revisionId: upserted.revisionId }
+    const readA = await call(tokens.A, "kl_read_source", revisionRef)
+    expect(readA.json, readA.text).toMatchObject({ found: true, sourceId: upserted.sourceId })
+    expect(readA.text).toContain("канарейка")
+    const statusB = await call(tokens.B, "kl_get_ingestion_status", { jobId: upserted.jobId })
+    expect(statusB.json, statusB.text).toEqual({ found: false })
+    const readB = await call(tokens.B, "kl_read_source", revisionRef)
+    expect(readB.json, readB.text).toEqual({ found: false })
+    const hideB = await call(tokens.B, "kl_set_source_availability", {
+      ...identity,
+      available: false,
+      reason: "isolation probe",
+    })
+    expect(hideB.json, hideB.text).toEqual({ outcome: "not_found" })
+    expect(await tenantCount("knowledge_sources", TENANT_B)).toBe(0)
+    // Control: the same call in A finds the source and hides it.
+    const hideA = await call(tokens.A, "kl_set_source_availability", {
+      ...identity,
+      available: false,
+      reason: "isolation probe",
+    })
+    expect(hideA.json, hideA.text).toEqual({ outcome: "updated" })
+    expect(await tenantCount("knowledge_sources", TENANT_A)).toBe(1)
+
     // hitl_requests has no tenant_id yet: the hitl tools refuse every tenant but the default.
     for (const [name, args] of [
       ["hitl_request", { question: `iso hitl ${TAG}?` }],

@@ -1,14 +1,18 @@
 /**
  * Semantic answer cache repository. Two-stage lookup (exact
- * question_hash → cosine ≥ threshold) gated by TTL + source-drift (every cited
- * material's updated_at must predate the cached answer), soft-invalidation,
- * and stats. Raw SQL via tx.execute — the CTE is beyond the query builder.
+ * question_hash → cosine ≥ threshold) gated by TTL, source drift (every cited
+ * material's updated_at must predate the cached answer) and visibility (every
+ * cited material must still be retrievable — the predicate search applies, so a
+ * superseded revision or a retracted or unavailable source stops a hit at once),
+ * soft-invalidation, and stats. Raw SQL via tx.execute — the CTE is beyond the
+ * query builder.
  */
 
 import type { Transaction } from "@agenticmind/shared/database/client"
 import type { Citation } from "@agenticmind/shared/lib/knowledge/synth"
 
 import { mapDatabaseError } from "@agenticmind/shared/database/database-error"
+import { retrievableMaterial } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import { answerCache } from "@agenticmind/shared/database/schema"
 import { hashQuestion } from "@agenticmind/shared/lib/knowledge/answer-cache-keys"
 import { toVectorLiteral } from "@agenticmind/shared/lib/knowledge/vector"
@@ -79,8 +83,9 @@ const toCachedAnswer = (r: CacheRow): CachedAnswer => {
 
 /**
  * Two-stage lookup. Returns the cached answer or null on miss. A hit requires
- * TTL not expired AND no cited material edited since caching. Bumps hit_count
- * on hit (awaited; cheap).
+ * TTL not expired, no cited material edited since caching, AND every cited
+ * material still retrievable (retrievable.ts, unscoped: the cache is never read
+ * for a scoped call). Bumps hit_count on hit (awaited; cheap).
  */
 export const lookupAnswer = (props: {
   tx: Transaction
@@ -105,6 +110,10 @@ export const lookupAnswer = (props: {
               WHERE NOT EXISTS (
                 SELECT 1 FROM materials m WHERE m.id = sid AND m.updated_at < a.created_at
               )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM unnest(a.source_material_ids) rid
+              WHERE NOT (${retrievableMaterial(sql`rid`)})
             )
         ), hash_hit AS (
           SELECT v.*, 1 AS rank_priority FROM valid v WHERE v.question_hash = ${hash} LIMIT 1

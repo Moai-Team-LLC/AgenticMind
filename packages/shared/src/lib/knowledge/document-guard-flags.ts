@@ -9,6 +9,13 @@ import { recordGuardEvent } from "@agenticmind/shared/database/query/knowledge/g
 import { createHash } from "node:crypto"
 
 /**
+ * The flags one model step returned for a document. Card extraction runs
+ * outside any transaction (background jobs), so the flags travel with its
+ * result until the transaction that stores the cards records them.
+ */
+export type DocumentGuardFlagSet = { tool: string; flags: readonly string[] }
+
+/**
  * Records that the gateway flagged a document it let through: one `guard_events`
  * row per flag (reason `<flag>_flagged`, the document's sha256 — never its text)
  * and one worker log line naming the material. Runs in a savepoint so a failed
@@ -45,5 +52,23 @@ export const recordDocumentGuardFlags = async (props: {
     console.warn(
       `index: guard event not recorded for material ${props.materialId}: ${String(error)}`,
     )
+  }
+}
+
+/** Records every set (see recordDocumentGuardFlags); a set without flags writes nothing. */
+export const recordDocumentGuardFlagSets = async (props: {
+  tx: Transaction
+  materialId: string
+  body: string
+  sets: readonly DocumentGuardFlagSet[]
+}): Promise<void> => {
+  for (const set of props.sets) {
+    await recordDocumentGuardFlags({
+      tx: props.tx,
+      materialId: props.materialId,
+      tool: set.tool,
+      body: props.body,
+      flags: set.flags,
+    })
   }
 }

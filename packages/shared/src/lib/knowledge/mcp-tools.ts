@@ -8,11 +8,21 @@
 
 import type { Transaction } from "@agenticmind/shared/database/client"
 import type { KnowledgeHit } from "@agenticmind/shared/database/query/knowledge/chunks"
+import type { RetrievalScope } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import type { LlmModel } from "@agenticmind/shared/lib/ai/model"
 import type { AnswerPolicy } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import type { KnowledgeBlobStore } from "@agenticmind/shared/lib/knowledge/blobstore"
 import type { GraphStore } from "@agenticmind/shared/lib/knowledge/graph-store"
 import type { RetrievalParams } from "@agenticmind/shared/lib/knowledge/retrieval-params"
+import type {
+  IngestionStatus,
+  SearchMode,
+  klGetIngestionStatusOutput,
+  klReadSourceOutput,
+  klUpsertSourceOutput,
+} from "@agenticmind/shared/lib/knowledge/source-contract"
+import type { SourceRef } from "@agenticmind/shared/lib/knowledge/source-refs"
+import type { UpsertSourceDeps } from "@agenticmind/shared/lib/knowledge/source-upsert"
 import type { CallerContext } from "@agenticmind/shared/lib/knowledge/synth"
 import type { CorpusChunk } from "@agenticmind/shared/lib/skill/compile-live"
 
@@ -29,6 +39,7 @@ import {
 } from "@agenticmind/shared/database/query/knowledge/beliefs"
 import { searchChunks } from "@agenticmind/shared/database/query/knowledge/chunks"
 import { recordGuardEvent } from "@agenticmind/shared/database/query/knowledge/guard-events"
+import { getIngestionJob } from "@agenticmind/shared/database/query/knowledge/ingestion-jobs"
 import {
   findMaterialsByIdempotencyKey,
   getMaterial,
@@ -36,9 +47,18 @@ import {
 } from "@agenticmind/shared/database/query/knowledge/materials"
 import { checkRateLimit } from "@agenticmind/shared/database/query/knowledge/rate-limits"
 import {
+  isScoped,
+  retrievableMaterial,
+} from "@agenticmind/shared/database/query/knowledge/retrievable"
+import {
   insertSkillVersion,
   upsertSkill,
 } from "@agenticmind/shared/database/query/knowledge/skills"
+import {
+  getCorpusRevision,
+  getSource,
+  revisionOfMaterial,
+} from "@agenticmind/shared/database/query/knowledge/sources"
 import { SUPPORTED_LANGUAGES } from "@agenticmind/shared/database/schema/knowledge/_config"
 import { ask } from "@agenticmind/shared/lib/knowledge/ask"
 import { decayedConfidence, summarizeContested } from "@agenticmind/shared/lib/knowledge/belief"
@@ -51,15 +71,41 @@ import {
   isValidSignal,
 } from "@agenticmind/shared/lib/knowledge/feedback"
 import { guardInput, redactPii } from "@agenticmind/shared/lib/knowledge/guard"
-import { IDEMPOTENCY_KEY_PATTERN, ingestText } from "@agenticmind/shared/lib/knowledge/ingest"
+import {
+  IDEMPOTENCY_KEY_PATTERN,
+  ingestText,
+  SYNC_INGEST_BUDGET_MS,
+} from "@agenticmind/shared/lib/knowledge/ingest"
 import { removeMaterial } from "@agenticmind/shared/lib/knowledge/ingestion"
 import { resolveJudgeModel } from "@agenticmind/shared/lib/knowledge/judge-model"
 import { embedKnowledgeText } from "@agenticmind/shared/lib/knowledge/llm"
 import { hasScope } from "@agenticmind/shared/lib/knowledge/mcp-scopes"
 import { createGraphContextProvider } from "@agenticmind/shared/lib/knowledge/qaplan"
+import {
+  forgetSourceFields,
+  ingestDescriptorFields,
+  ingestSourceField,
+  klGetIngestionStatusInput,
+  klReadSourceInput,
+  klSetSourceAvailabilityInput,
+  klUpsertSourceInput,
+  retrievalScopeFields,
+} from "@agenticmind/shared/lib/knowledge/source-contract"
+import {
+  retractSource,
+  setSourceAvailability,
+} from "@agenticmind/shared/lib/knowledge/source-lifecycle"
+import { ReadSourceError, readSource } from "@agenticmind/shared/lib/knowledge/source-read"
+import {
+  chunkSegmentsFor,
+  citationKnowledgeType,
+  sourceRefsFor,
+} from "@agenticmind/shared/lib/knowledge/source-refs"
 import { LIFECYCLES } from "@agenticmind/shared/lib/knowledge/source-trust"
+import { SourceInputError, upsertSource } from "@agenticmind/shared/lib/knowledge/source-upsert"
 import { compileSkillLive } from "@agenticmind/shared/lib/skill/compile-live"
 import { aiSettings } from "@agenticmind/shared/settings/ai-settings"
+import { sql } from "drizzle-orm"
 import { createHash, randomUUID } from "node:crypto"
 import * as z from "zod"
 
@@ -155,6 +201,19 @@ const enforceGuards = async (deps: McpToolDeps, tool: string, text: string): Pro
   }
 }
 
+/** The retrieval scope a kl_search / kl_ask_global call asks for. */
+const scopeOf = (args: {
+  mode?: SearchMode
+  sourceTypes?: string[]
+  period?: { from?: string; to?: string }
+}): RetrievalScope => {
+  return {
+    ...(args.mode !== undefined ? { mode: args.mode } : {}),
+    ...(args.sourceTypes !== undefined ? { sourceTypes: args.sourceTypes } : {}),
+    ...(args.period !== undefined ? { period: args.period } : {}),
+  }
+}
+
 export const klSearchInput = z.object({
   q: z.string().min(1),
   /** Extra sub-queries fanned out in one round-trip; results merged + deduped. */
@@ -162,6 +221,7 @@ export const klSearchInput = z.object({
   limit: z.number().int().positive().max(50).optional(),
   /** Return the best ~N tokens of context instead of a fixed count of passages. */
   tokenBudget: z.number().int().positive().max(32_000).optional(),
+  ...retrievalScopeFields,
 })
 
 /** Fan out sub-queries concurrently, merge hits by chunk (keep the best score). */
@@ -169,6 +229,7 @@ const searchMerged = async (
   deps: McpToolDeps,
   queries: string[],
   limit: number,
+  scope?: RetrievalScope,
 ): Promise<KnowledgeHit[]> => {
   const perQuery = await Promise.all(
     queries.map(async (query): Promise<KnowledgeHit[]> => {
@@ -176,7 +237,7 @@ const searchMerged = async (
       if (e.isErr()) {
         throw new Error(`kl_search: embed: ${e.error.message}`)
       }
-      const h = await searchChunks({ tx: deps.tx, queryEmbedding: e.value, limit })
+      const h = await searchChunks({ tx: deps.tx, queryEmbedding: e.value, limit, scope })
       if (h.isErr()) {
         throw new Error(`kl_search: ${h.error.message}`)
       }
@@ -205,7 +266,8 @@ export const klSearch = async (
   args: z.infer<typeof klSearchInput>,
 ): Promise<{
   query: string
-  hits: { materialId: string; title: string; snippet: string; score: number }[]
+  mode?: SearchMode
+  hits: ({ materialId: string; title: string; snippet: string; score: number } & SourceRef)[]
 }> => {
   const queries = [...new Set([args.q, ...(args.queries ?? [])].map((s) => s.trim()))].filter(
     (s) => s.length > 0,
@@ -215,13 +277,21 @@ export const klSearch = async (
   }
   const limit = args.limit !== undefined && args.limit > 0 && args.limit <= 50 ? args.limit : 10
 
-  const ranked = await searchMerged(deps, queries, limit)
+  const ranked = await searchMerged(deps, queries, limit, scopeOf(args))
   const selected =
     args.tokenBudget !== undefined
       ? packByTokenBudget(ranked, args.tokenBudget, (h) => approxTokens(h.body))
       : ranked.slice(0, limit)
 
   const titles = new Map<string, string>()
+  const refOf = await sourceRefsFor(
+    deps.tx,
+    selected.map((h) => h.materialId),
+  )
+  const segOf = await chunkSegmentsFor(
+    deps.tx,
+    selected.map((h) => h.chunkId),
+  )
   const out = []
   for (const h of selected) {
     out.push({
@@ -229,9 +299,11 @@ export const klSearch = async (
       title: await resolveTitle(deps.tx, h.materialId, titles),
       snippet: snippet(h.body),
       score: h.score,
+      ...refOf(h.materialId),
+      ...segOf(h.chunkId),
     })
   }
-  return { query: args.q, hits: out }
+  return { query: args.q, ...(args.mode !== undefined ? { mode: args.mode } : {}), hits: out }
 }
 
 export const klAskGlobalInput = z.object({
@@ -243,7 +315,23 @@ export const klAskGlobalInput = z.object({
     .array(z.object({ label: z.string().min(1), value: z.string().min(1) }))
     .max(20)
     .optional(),
+  ...retrievalScopeFields,
 })
+
+/**
+ * The graph-context provider for kl_ask_global (qaplan's multi-hop traversal),
+ * when a graph store is configured. Graph relations record no material they came
+ * from, so they cannot be held to a retrieval scope: a call that sets `mode`,
+ * `sourceTypes` or `period` is answered without graph context rather than with
+ * relations from outside the scope.
+ */
+export const graphContextFor = (
+  deps: Pick<McpToolDeps, "graph" | "chatModel">,
+  scope?: RetrievalScope,
+) =>
+  deps.graph === undefined || isScoped(scope)
+    ? undefined
+    : createGraphContextProvider({ repo: deps.graph, chatModel: deps.chatModel })
 
 /** Kl_ask_global — RAG synthesis with citations (reuses the ask pipeline). */
 export const klAskGlobal = async (deps: McpToolDeps, args: z.infer<typeof klAskGlobalInput>) => {
@@ -256,12 +344,16 @@ export const klAskGlobal = async (deps: McpToolDeps, args: z.infer<typeof klAskG
     ...(args.intent !== undefined ? { intent: args.intent } : {}),
     ...(args.facts !== undefined ? { facts: args.facts } : {}),
   }
+  const scope = scopeOf(args)
   const answer = await ask({
     tx: deps.tx,
     question: args.question,
     memberContext: callerContext,
     cardsEnabled: deps.cardsEnabled,
-    cacheEnabled: deps.cacheEnabled,
+    // The answer cache does not key on the scope yet: a scoped question neither
+    // reads nor writes it.
+    cacheEnabled: isScoped(scope) ? false : deps.cacheEnabled,
+    scope,
     chatModel: deps.chatModel,
     // Corpus-adaptive retrieval profile (Lever 3.2); each field falls back to the
     // engine default when the profile is unset or omits it.
@@ -274,22 +366,45 @@ export const klAskGlobal = async (deps: McpToolDeps, args: z.infer<typeof klAskG
     evalHarvest: deps.evalHarvest,
     answerPolicy: deps.answerPolicy,
     piiRedaction: deps.piiRedaction,
-    // Tier-2: wire qaplan's multi-hop graph traversal as the graph-context
-    // Provider when a graph store is configured.
-    graphContext:
-      deps.graph !== undefined
-        ? createGraphContextProvider({ repo: deps.graph, chatModel: deps.chatModel })
-        : undefined,
+    graphContext: graphContextFor(deps, scope),
   })
   if (answer.isErr()) {
     throw new Error(`kl_ask_global: ${answer.error.message}`)
   }
-  return answer.value
+  // Each citation says which source and revision it came from; the corpus revision
+  // says which state of the corpus the answer was built on.
+  const refOf = await sourceRefsFor(
+    deps.tx,
+    answer.value.citations.map((c) => c.materialId),
+  )
+  const segOf = await chunkSegmentsFor(
+    deps.tx,
+    answer.value.citations.map((c) => c.chunkId),
+  )
+  const corpus = await getCorpusRevision({ tx: deps.tx })
+  return {
+    ...answer.value,
+    citations: answer.value.citations.map((c) => {
+      const ref = refOf(c.materialId)
+      return {
+        ...c,
+        ...ref,
+        ...segOf(c.chunkId),
+        knowledgeType: citationKnowledgeType(c.origin, ref.knowledgeType, c.spanStart),
+      }
+    }),
+    ...(scope.mode !== undefined ? { mode: scope.mode } : {}),
+    corpusRevision: corpus.isOk() ? corpus.value : 0,
+  }
 }
 
 export const klGetMaterialInput = z.object({ id: z.string().min(1) })
 
-/** Kl_get_material — fetch a single material's metadata by id. */
+/**
+ * Kl_get_material — fetch a single material's metadata by id. A material of a
+ * retracted or unavailable source reads exactly like a missing one; a
+ * superseded revision's material stays readable (history mode cites it).
+ */
 export const klGetMaterial = async (
   deps: McpToolDeps,
   args: z.infer<typeof klGetMaterialInput>,
@@ -299,6 +414,12 @@ export const klGetMaterial = async (
     throw new Error(`kl_get_material: ${res.error.message}`)
   }
   if (res.value === null) {
+    throw new Error("kl_get_material: not found")
+  }
+  const visible = await deps.tx.execute(
+    sql`select ${retrievableMaterial(sql`${res.value.id}::uuid`, { mode: "history" })} as ok`,
+  )
+  if ((visible.rows[0] as { ok?: boolean } | undefined)?.ok !== true) {
     throw new Error("kl_get_material: not found")
   }
   return res.value
@@ -572,18 +693,81 @@ export const klIngestInput = z.object({
   idempotencyKey: z.string().regex(IDEMPOTENCY_KEY_PATTERN).optional(),
   /** false skips fact-card extraction for this call; it cannot turn cards on. */
   cards: z.boolean().optional(),
+  /** Make the ingest idempotent: the same source + content is a no-op, changed
+   * content becomes a new revision (the kl_upsert_source path). */
+  source: ingestSourceField.optional(),
+  /** Without `source`: when the event happened and what the content stands for. */
+  ...ingestDescriptorFields,
+  /** true: return at once with a job id (see kl_get_ingestion_status). false:
+   * answer within the request's time cap, the rest in a background job.
+   * Omitted: run inline, as in 1.11. */
+  async: z.boolean().optional(),
 })
+
+/**
+ * How a kl_ingest call runs. Without `async` it is the 1.11 call and runs inline,
+ * as before: the answer carries every card. `async: false` answers within the
+ * request's time cap and hands what does not fit to a background job;
+ * `async: true` queues at once.
+ */
+export const ingestRunMode = (args: {
+  async?: boolean
+}): { async: true } | { budgetMs: number } | Record<string, never> => {
+  if (args.async === true) {
+    return { async: true }
+  }
+  if (args.async === false) {
+    return { budgetMs: SYNC_INGEST_BUDGET_MS }
+  }
+  return {}
+}
 
 /**
  * Kl_ingest -- push text into the knowledge base (chunk + embed + cards +
  * graph). Requires knowledge:write. Later kl_ask_global / kl_search can cite it.
- * Returns cardCount and existed; with idempotencyKey a repeat is a no-op.
+ * Returns status, cardCount, existed, ingestionStatus and jobId; with
+ * idempotencyKey a repeat is a no-op. With `source` it is the kl_upsert_source
+ * path instead (idempotent by content), which an idempotencyKey cannot join.
  */
 export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestInput>) => {
   if (!hasScope(deps.scopes, "knowledge:write")) {
     throw new Error("kl_ingest: missing required scope 'knowledge:write'")
   }
+  if (args.source !== undefined && args.idempotencyKey !== undefined) {
+    // Two idempotency mechanisms on one call would disagree about "the same";
+    // refuse instead of silently honouring one of them.
+    throw new Error(
+      "kl_ingest: pass either 'source' (idempotent by content) or 'idempotencyKey', not both",
+    )
+  }
   await enforceGuards(deps, "kl_ingest", `${args.title} ${args.text.slice(0, 2000)}`)
+  if (
+    args.source !== undefined &&
+    (args.occurredAt !== undefined || args.knowledgeType !== undefined)
+  ) {
+    throw new Error(
+      "kl_ingest: with 'source', set knowledgeType in 'source'; occurredAt is for an ingest without a source (use kl_upsert_source for a dated revision)",
+    )
+  }
+  const identity = args.source
+  if (identity !== undefined) {
+    // Idempotent ingest: the kl_upsert_source path, with the text as the revision.
+    // `cards: false` switches card extraction off here too.
+    const upsertDeps = {
+      ...sourceDeps(deps),
+      cardsEnabled: deps.cardsEnabled === true && args.cards !== false,
+    }
+    return withSourceErrors("kl_ingest", async () =>
+      upsertSource(
+        upsertDeps,
+        {
+          source: { ...identity, title: args.title, language: args.language },
+          revision: { text: args.text },
+        },
+        { lifecycle: args.lifecycle, trustTier: args.trustTier },
+      ),
+    )
+  }
   if (deps.blobStore === undefined) {
     throw new Error("kl_ingest: blob store not configured")
   }
@@ -601,6 +785,10 @@ export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestI
     lifecycle: args.lifecycle,
     trustTier: args.trustTier,
     idempotencyKey: args.idempotencyKey,
+    occurredAt: args.occurredAt,
+    knowledgeType: args.knowledgeType,
+    createdBy: deps.actorUuid ?? null,
+    ...ingestRunMode(args),
   })
   if (res.isErr()) {
     throw new Error(`kl_ingest: ${res.error.message}`)
@@ -652,6 +840,98 @@ export const klMaterialByKey = async (
     cardCount: stats.value.cardCount,
     createdAt: material.createdAt,
     matches: found.value.length,
+  }
+}
+
+const sourceDeps = (deps: McpToolDeps): UpsertSourceDeps => {
+  return {
+    tx: deps.tx,
+    actorUuid: deps.actorUuid ?? null,
+    scopes: deps.scopes,
+    cardsEnabled: deps.cardsEnabled,
+    acceptanceEvaluator: deps.acceptanceEvaluator,
+    graphragEnabled: deps.graph !== undefined,
+  }
+}
+
+/** Runs a source operation, turning a refused delivery into `<tool>: <reason>`. */
+const withSourceErrors = async <T>(tool: string, run: () => Promise<T>): Promise<T> => {
+  try {
+    return await run()
+  } catch (error) {
+    if (error instanceof SourceInputError) {
+      throw new SourceInputError(`${tool}: ${error.message}`, { cause: error })
+    }
+    throw error
+  }
+}
+
+/**
+ * Kl_upsert_source -- record one delivery of a source (see source-upsert.ts):
+ * unchanged, stale, or accepted with a background indexing job. Requires
+ * knowledge:write; the source's owner or knowledge:admin may update it.
+ */
+export const klUpsertSource = async (
+  deps: McpToolDeps,
+  args: z.infer<typeof klUpsertSourceInput>,
+): Promise<z.infer<typeof klUpsertSourceOutput>> => {
+  if (!hasScope(deps.scopes, "knowledge:write")) {
+    throw new Error("kl_upsert_source: missing required scope 'knowledge:write'")
+  }
+  const sample =
+    args.revision.text ?? (args.revision.segments ?? []).map((seg) => seg.text).join("\n")
+  await enforceGuards(
+    deps,
+    "kl_upsert_source",
+    `${args.source.title ?? ""} ${sample.slice(0, 2000)}`,
+  )
+  const { materialId: _materialId, ...envelope } = await withSourceErrors(
+    "kl_upsert_source",
+    async () => upsertSource(sourceDeps(deps), args),
+  )
+  return envelope
+}
+
+/**
+ * Kl_get_ingestion_status -- read a background indexing job by id. A job is
+ * visible to the principal that created it, or with knowledge:admin; anything
+ * else — another writer's job, an unknown id — reads as not found.
+ */
+export const klGetIngestionStatus = async (
+  deps: McpToolDeps,
+  args: z.infer<typeof klGetIngestionStatusInput>,
+): Promise<z.infer<typeof klGetIngestionStatusOutput>> => {
+  if (!hasScope(deps.scopes, "knowledge:write")) {
+    throw new Error("kl_get_ingestion_status: missing required scope 'knowledge:write'")
+  }
+  const res = await getIngestionJob({ tx: deps.tx, id: args.jobId })
+  if (res.isErr()) {
+    throw new Error(`kl_get_ingestion_status: ${res.error.message}`)
+  }
+  const job = res.value
+  const own = job !== null && job.createdBy !== null && job.createdBy === (deps.actorUuid ?? null)
+  if (job === null || !(own || hasScope(deps.scopes, "knowledge:admin"))) {
+    return { found: false }
+  }
+  type Found = Extract<z.infer<typeof klGetIngestionStatusOutput>, { found: true }>
+  const coverage = job.coverage as Found["coverage"]
+  let isCurrent = true // a material ingested without a source is always current
+  if (job.sourceId !== null) {
+    const source = await getSource({ tx: deps.tx, id: job.sourceId })
+    isCurrent = source.isOk() && source.value?.currentRevisionId === job.revisionId
+  }
+  return {
+    found: true,
+    jobId: job.id,
+    status: job.status as IngestionStatus,
+    sourceId: job.sourceId,
+    revisionId: job.revisionId,
+    materialId: job.materialId,
+    isCurrent,
+    attempts: job.attempts,
+    coverage: coverage ?? null,
+    error: job.errorCode !== null ? { code: job.errorCode, message: job.errorMessage ?? "" } : null,
+    updatedAt: job.updatedAt.toISOString(),
   }
 }
 
@@ -766,7 +1046,7 @@ export const klCompileSkill = async (
   }
 }
 
-export const klForgetInput = z.object({ id: z.string().min(1) })
+export const klForgetInput = z.object({ id: z.string().min(1), ...forgetSourceFields })
 
 /**
  * Kl_forget -- the inverse of kl_ingest: permanently delete a material by its
@@ -779,14 +1059,96 @@ export const klForget = async (deps: McpToolDeps, args: z.infer<typeof klForgetI
   if (!hasScope(deps.scopes, "knowledge:admin")) {
     throw new Error("kl_forget: missing required scope 'knowledge:admin'")
   }
+  const lifecycle = { tx: deps.tx, actorUuid: deps.actorUuid ?? null, scopes: deps.scopes }
+  const reason = args.reason ?? null
+  // A source by its external identity: `id` is the external ID.
+  if (args.sourceType !== undefined) {
+    const retracted = await retractSource(
+      lifecycle,
+      {
+        identity: {
+          connectionId: args.connectionId ?? "default",
+          sourceType: args.sourceType,
+          externalId: args.id,
+        },
+      },
+      reason,
+    )
+    return retracted.found
+      ? { id: args.id, retracted: true, ...omitFound(retracted) }
+      : { id: args.id, retracted: false }
+  }
+  // A source by its id.
+  const bySourceId = await retractSource(lifecycle, { sourceId: args.id }, reason)
+  if (bySourceId.found) {
+    return { id: args.id, retracted: true, ...omitFound(bySourceId) }
+  }
   if (deps.blobStore === undefined) {
     throw new Error("kl_forget: blob store not configured")
+  }
+  // A material: as before, unless it belongs to a source revision.
+  const owned = await revisionOfMaterial({ tx: deps.tx, materialId: args.id })
+  if (owned.isOk() && owned.value !== null) {
+    throw new Error(
+      `kl_forget: material ${args.id} belongs to source ${owned.value.sourceId}; retract the source instead`,
+    )
   }
   const res = await removeMaterial({ tx: deps.tx, blobStore: deps.blobStore, id: args.id })
   if (res.isErr()) {
     throw new Error(`kl_forget: ${res.error.message}`)
   }
   return { id: args.id, ...res.value }
+}
+
+const omitFound = <T extends { found: true }>(r: T): Omit<T, "found"> => {
+  const { found: _found, ...rest } = r
+  return rest
+}
+
+/**
+ * Kl_read_source -- the stored content of a source revision, current or cited,
+ * whole or in pages (source-read.ts). Requires knowledge:read; a retracted,
+ * unavailable or unknown source reads as not found.
+ */
+export const klReadSource = async (
+  deps: McpToolDeps,
+  args: z.infer<typeof klReadSourceInput>,
+): Promise<z.infer<typeof klReadSourceOutput>> => {
+  if (!hasScope(deps.scopes, "knowledge:read")) {
+    throw new Error("kl_read_source: missing required scope 'knowledge:read'")
+  }
+  try {
+    return await readSource(deps.tx, args)
+  } catch (error) {
+    if (error instanceof ReadSourceError) {
+      throw new ReadSourceError(`kl_read_source: ${error.message}`, { cause: error })
+    }
+    throw error
+  }
+}
+
+/**
+ * Kl_set_source_availability -- keep a source whose content left the provider
+ * but leave it out of answers, or bring it back. The owner with knowledge:write,
+ * or knowledge:admin; anything else reads as not_found.
+ */
+export const klSetSourceAvailability = async (
+  deps: McpToolDeps,
+  args: z.infer<typeof klSetSourceAvailabilityInput>,
+): Promise<{ outcome: "updated" | "unchanged" | "not_found" }> => {
+  if (!hasScope(deps.scopes, "knowledge:write")) {
+    throw new Error("kl_set_source_availability: missing required scope 'knowledge:write'")
+  }
+  return setSourceAvailability(
+    { tx: deps.tx, actorUuid: deps.actorUuid ?? null, scopes: deps.scopes },
+    {
+      connectionId: args.connectionId ?? "default",
+      sourceType: args.sourceType,
+      externalId: args.externalId,
+    },
+    args.available,
+    args.reason,
+  )
 }
 
 export const hitlRequestInput = z.object({
@@ -934,20 +1296,20 @@ export const hitlGet = async (
  * a newly-required field). The contract snapshot test (mcp-contract.test.ts)
  * guards against silent drift. See CONTRACT.md for the policy.
  */
-export const MCP_CONTRACT_VERSION = "1.11.0"
+export const MCP_CONTRACT_VERSION = "1.12.0"
 
 /** Tool metadata (name + description + input schema) for MCP registration. */
 export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_search",
     description:
-      "Search the knowledge base by keyword/semantic similarity. Returns matching passages with material titles and similarity scores. Pass `queries` (a batch of sub-questions) to retrieve for several angles in one round-trip — results are merged and deduped. Pass `tokenBudget` to get the best ~N tokens of context instead of a fixed count (agents on a context budget). Prefer for exploratory lookups; use kl_ask_global for a synthesised answer with citations.",
+      "Search the knowledge base by keyword/semantic similarity. Returns matching passages with material titles and similarity scores. Pass `queries` (a batch of sub-questions) to retrieve for several angles in one round-trip — results are merged and deduped. Pass `tokenBudget` to get the best ~N tokens of context instead of a fixed count (agents on a context budget). Pass `mode` — current (canonical knowledge only), research (every knowledge type, labelled) or history (also superseded revisions) — and `sourceTypes` / `period` to narrow by source. Prefer for exploratory lookups; use kl_ask_global for a synthesised answer with citations.",
     inputSchema: klSearchInput,
   },
   {
     name: "kl_ask_global",
     description:
-      "Ask a natural-language question about the knowledge base. Retrieves the most relevant passages, synthesises an answer, and returns citation markers ([1], [2], …) keyed to source materials.",
+      "Ask a natural-language question about the knowledge base. Retrieves the most relevant passages, synthesises an answer, and returns citation markers ([1], [2], …) keyed to source materials. Pass `mode` (current | research | history) and `sourceTypes` / `period` with the same meaning as kl_search.",
     inputSchema: klAskGlobalInput,
   },
   {
@@ -988,7 +1350,7 @@ export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_ingest",
     description:
-      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed.",
+      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status. Without `source`, `occurredAt` (when the event happened) and `knowledgeType` (canonical | evidence | inference) let `period` and `mode` apply to the content.",
     inputSchema: klIngestInput,
   },
   {
@@ -1006,8 +1368,32 @@ export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_forget",
     description:
-      "Forget (permanently delete) a single material by its UUID and everything derived from it — chunks, embeddings, fact cards, and graph mentions. The inverse of kl_ingest, for retraction or right-to-erasure. Requires the elevated knowledge:admin scope.",
+      "Forget (permanently delete) a single material by its UUID and everything derived from it — chunks, embeddings, fact cards, and graph mentions. The inverse of kl_ingest, for retraction or right-to-erasure. To retract a source, pass its source UUID as `id`, or pass `sourceType` (+ `connectionId`) and its external ID as `id`: the source leaves search, answers and reads at once, its revisions and derived data are purged in the background, and a later delivery of the same source does not bring it back. Requires the elevated knowledge:admin scope.",
     inputSchema: klForgetInput,
+  },
+  {
+    name: "kl_upsert_source",
+    description:
+      "Create or update a source by its external identity (sourceType + externalId within a connection) with a new revision — plain text or dialogue segments with speaker and timecodes. Idempotent: the same content answers 'unchanged', an older externalVersion 'stale', a mismatched expectedRevisionId 'conflict', a retracted source 'retracted'. An accepted revision is indexed in the background (poll kl_get_ingestion_status with the returned jobId) and replaces the current one only once it is searchable. Requires knowledge:write.",
+    inputSchema: klUpsertSourceInput,
+  },
+  {
+    name: "kl_get_ingestion_status",
+    description:
+      "Read a background indexing job by the jobId kl_upsert_source or kl_ingest returned: status (queued, indexing, text_ready, ready, retry_wait, failed, superseded, retracted), attempts, card-extraction coverage and a safe error description. text_ready means the passages are searchable while cards are still being built. A job of another writer reads as not found. Requires knowledge:write.",
+    inputSchema: klGetIngestionStatusInput,
+  },
+  {
+    name: "kl_read_source",
+    description:
+      "Read the stored content of a source revision — the current one, or the exact revision an earlier citation names — whole or by segment range / character offset, with a size cap and paging. Returns the content hash so a quote can be checked against it. Not found and not permitted look the same. Requires knowledge:read.",
+    inputSchema: klReadSourceInput,
+  },
+  {
+    name: "kl_set_source_availability",
+    description:
+      "Mark a source unavailable when its content disappeared at the provider (e.g. a file removed from a repository) without retracting it: it is kept but left out of search, answers, reads and counts until marked available again (or a changed revision is upserted). Allowed for the source's owner with knowledge:write, or with knowledge:admin; anything else answers not_found.",
+    inputSchema: klSetSourceAvailabilityInput,
   },
   {
     name: "hitl_request",

@@ -1,0 +1,33 @@
+/**
+ * Contract items declared ahead of the code that serves them. Contract 1.12.0
+ * is frozen first and implemented change by change; until a tool or field is
+ * implemented, the server does not list the tool and refuses a call that sets
+ * the field — it never accepts a field only to ignore it.
+ *
+ * Each implementation change removes its entries. contract-pending.test.ts
+ * fails once the package version reaches PENDING_RELEASE while anything is
+ * still listed, so the release cannot ship a contract the server only pretends
+ * to serve.
+ */
+
+/** The release these items are promised for. */
+export const PENDING_RELEASE = "0.15.0"
+
+/** Tools in the contract that the server does not register yet. */
+export const PENDING_TOOLS: readonly string[] = []
+
+/** Optional input fields of served tools that the server does not honour yet. */
+export const PENDING_FIELDS: Readonly<Record<string, readonly string[]>> = {}
+
+/** The pending fields a call actually sets (present and not undefined). */
+export const pendingFieldsIn = (
+  tool: string,
+  args: Record<string, unknown>,
+  pending: Readonly<Record<string, readonly string[]>> = PENDING_FIELDS,
+): string[] => (pending[tool] ?? []).filter((field) => args[field] !== undefined)
+
+/** The refusal a call with pending fields gets. */
+export const pendingFieldsMessage = (tool: string, fields: readonly string[]): string =>
+  `${tool}: ${fields.map((f) => `'${f}'`).join(", ")} ${
+    fields.length === 1 ? "is" : "are"
+  } in contract 1.12.0 but not supported by this server yet`

@@ -22,7 +22,8 @@ checks it adds pass.
 | Env var | Default | What it does |
 | --- | --- | --- |
 | `MCP_MAX_REQUEST_BODY_BYTES` | `standard`: no limit · `strict`: 2 MiB | Caps the `/mcp` request body. It is read with a byte counter and answered `413` once the cap is crossed — before auth, parsing, schema validation or any model call. 2 MiB leaves room for a 200 000-character `kl_ingest.text` even from clients that escape non-ASCII as `\uXXXX`. |
-| `MCP_MAX_TOOL_INPUT_ELEMENTS` | `standard`: no limit · `strict`: 10 000 | Caps array elements + object keys in one tool call's arguments (MCP SDK `maxToolInputElements`, GHSA-46jr-4wx8-v453). Over the cap the call gets an `isError` result and the schema never runs. |
+| `MCP_MAX_TOOL_INPUT_ELEMENTS` | `standard`: no limit · `strict`: 40 000 | Caps array elements + object keys in one tool call's arguments (MCP SDK `maxToolInputElements`, GHSA-46jr-4wx8-v453). Over the cap the call gets an `isError` result and the schema never runs. |
+| `CHAT_STRUCTURED_OUTPUTS` | `standard`: off · `strict`: on | `true` sends the JSON schema of every structured call (card extraction, judges) to the chat endpoint as a strict structured-output constraint; `false` asks for JSON only. Turn it off for an endpoint or model that rejects JSON-schema `response_format`. |
 
 Both must be positive integers; any other value refuses to start, in both profiles.
 Behind a reverse proxy, set its body limit too.
@@ -120,7 +121,7 @@ sources is flagged (`staleSourcesOnly`, status → `needs_review`).
 | `DATABASE_APP_ROLE` | unset | Downgrades each request transaction to a least-privilege Postgres role via `SET LOCAL ROLE`, so row-level security is enforced even on an owner/superuser connection. Set this whenever you rely on tenant isolation. |
 | `AGENTICMIND_REQUIRE_RLS` | `1` in the images | `1` runs the boot role guard: the server and the worker refuse to start (exit 78) unless the runtime login is not a superuser or BYPASSRLS, belongs to `DATABASE_APP_ROLE`, owns no table, has an empty default tenant, and every tenant table is under RLS. `0` for a single-tenant install that logs in as the owner. An empty value is refused. |
 | `MCP_API_KEY_TENANT` | unset | The tenant a static `MCP_API_KEY` request runs in. Without it every static-key tool call is refused (`unauthorized: token has no tenant`). Single-tenant installs set `00000000-0000-0000-0000-000000000000`. |
-| `WORKER_TENANTS` | default tenant | Comma-separated tenant UUIDs the worker may sweep, intersected with the tenants that hold active tokens. Empty or malformed refuses to start. Assurance drift runs for the default tenant only. |
+| `WORKER_TENANTS` | default tenant | Comma-separated tenant UUIDs the worker may sweep, intersected with the tenants that hold active tokens. Empty or malformed refuses to start. Assurance drift runs for the default tenant only. Ingestion jobs are not limited by it: they run for every tenant that holds or held a token and for `MCP_API_KEY_TENANT` (pass it to the worker too when the static key has its own tenant). |
 
 Tenant scoping itself is automatic: a token carries a tenant, every request runs in
 its tenant context, and RLS policies enforce isolation on read and write. See the

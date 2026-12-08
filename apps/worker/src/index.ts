@@ -1,10 +1,13 @@
 /**
- * AgenticMind worker — Postgres-only, no broker. The single background task is
- * the Tier-4 compounding sweep, scheduled daily via a Postgres advisory lock
- * (see jobs/knowledge-feedback/worker.ts). Durable scheduling lives in Postgres
- * itself — there is no separate queue or message broker to run.
+ * AgenticMind worker — Postgres-only, no broker. It runs the Tier-4
+ * compounding sweep (daily, under a Postgres advisory lock — see
+ * jobs/knowledge-feedback/worker.ts), the drift and HITL sweeps, and the
+ * background ingestion jobs (jobs/ingestion/worker.ts). Durable scheduling lives
+ * in Postgres itself — there is no separate queue or message broker to run.
  *
- * Sweeps touch only the tenants in WORKER_TENANTS (default: the default tenant).
+ * Sweeps touch only the tenants in WORKER_TENANTS (default: the default
+ * tenant). Ingestion jobs run for every tenant that can have queued one: the
+ * allow-list, every tenant that holds or held a token, and MCP_API_KEY_TENANT.
  */
 
 import { enforceDbRoleGuard, ROLE_GUARD_EXIT_CODE } from "@agenticmind/shared/database/role-guard"
@@ -16,6 +19,10 @@ import { initTracing } from "@/tracing"
 // The allow-list is configuration of this app, read at its composition root.
 // oxlint-disable-next-line node/no-process-env
 const tenants = parseWorkerTenants(process.env.WORKER_TENANTS)
+// The static key's tenant has no token row; its ingestion jobs are served too.
+// oxlint-disable-next-line node/no-process-env
+const rawKeyTenant = process.env.MCP_API_KEY_TENANT?.trim()
+const staticKeyTenant = rawKeyTenant === undefined || rawKeyTenant === "" ? undefined : rawKeyTenant
 if (!tenants.ok) {
   console.error(`refusing to start: ${tenants.reason}`)
   process.exit(ROLE_GUARD_EXIT_CODE)
@@ -47,6 +54,7 @@ const loadJobs = async () =>
     import("@/jobs/assurance-drift/worker"),
     import("@/jobs/hitl-expiry/worker"),
     import("@/jobs/hitl-resume/worker"),
+    import("@/jobs/ingestion/worker"),
   ])
 let jobs: Awaited<ReturnType<typeof loadJobs>>
 try {
@@ -62,12 +70,14 @@ const [
   { startAssuranceDriftScheduler },
   { startHitlExpiryScheduler },
   { startHitlResumeScheduler },
+  { startIngestionScheduler },
 ] = jobs
 
 const scheduler = startKnowledgeFeedbackScheduler(tenants.tenants)
 const driftScheduler = startAssuranceDriftScheduler(tenants.tenants)
 const hitlExpiryScheduler = startHitlExpiryScheduler()
 const hitlResumeScheduler = startHitlResumeScheduler()
+const ingestionScheduler = startIngestionScheduler(tenants.tenants, staticKeyTenant)
 
 const shutdown = (): void => {
   console.log(`[WORKER] ${new Date().toISOString()}: shutting down…`)
@@ -75,11 +85,12 @@ const shutdown = (): void => {
   driftScheduler.stop()
   hitlExpiryScheduler.stop()
   hitlResumeScheduler.stop()
+  ingestionScheduler.stop()
   process.exit(0)
 }
 process.on("SIGINT", shutdown)
 process.on("SIGTERM", shutdown)
 
 console.log(
-  `[WORKER] ${new Date().toISOString()}: AgenticMind worker ready (Postgres-scheduled feedback + assurance-drift + hitl-expiry + hitl-resume sweeps).`,
+  `[WORKER] ${new Date().toISOString()}: AgenticMind worker ready (Postgres-scheduled feedback + assurance-drift + hitl-expiry + hitl-resume sweeps + ingestion jobs).`,
 )

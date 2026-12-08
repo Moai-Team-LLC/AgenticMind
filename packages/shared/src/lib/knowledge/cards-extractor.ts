@@ -264,6 +264,8 @@ export const extractCards = (props: {
   body: string
   /** Guard flags the gateway returned for this document (see document-guard-flags). */
   onGuardFlags?: (flags: string[]) => void
+  /** Cancels the model call (and its retries), e.g. at a request deadline. */
+  abortSignal?: AbortSignal
 }): ResultAsync<CardInput[], CardsExtractError> => {
   const body = props.body.trim()
   if (body === "") {
@@ -283,6 +285,7 @@ export const extractCards = (props: {
         purpose: "knowledge cards extraction",
         documentInput: true,
         ...(props.onGuardFlags === undefined ? {} : { onGuardFlags: props.onGuardFlags }),
+        abortSignal: props.abortSignal,
       })
       .map((raw) => validateExtraction(raw))
       .mapErr((e): CardsExtractError => {
