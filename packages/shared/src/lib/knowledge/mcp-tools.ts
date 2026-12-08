@@ -318,6 +318,21 @@ export const klAskGlobalInput = z.object({
   ...retrievalScopeFields,
 })
 
+/**
+ * The graph-context provider for kl_ask_global (qaplan's multi-hop traversal),
+ * when a graph store is configured. Graph relations record no material they came
+ * from, so they cannot be held to a retrieval scope: a call that sets `mode`,
+ * `sourceTypes` or `period` is answered without graph context rather than with
+ * relations from outside the scope.
+ */
+export const graphContextFor = (
+  deps: Pick<McpToolDeps, "graph" | "chatModel">,
+  scope?: RetrievalScope,
+) =>
+  deps.graph === undefined || isScoped(scope)
+    ? undefined
+    : createGraphContextProvider({ repo: deps.graph, chatModel: deps.chatModel })
+
 /** Kl_ask_global — RAG synthesis with citations (reuses the ask pipeline). */
 export const klAskGlobal = async (deps: McpToolDeps, args: z.infer<typeof klAskGlobalInput>) => {
   await enforceGuards(deps, "kl_ask_global", args.question)
@@ -351,12 +366,7 @@ export const klAskGlobal = async (deps: McpToolDeps, args: z.infer<typeof klAskG
     evalHarvest: deps.evalHarvest,
     answerPolicy: deps.answerPolicy,
     piiRedaction: deps.piiRedaction,
-    // Tier-2: wire qaplan's multi-hop graph traversal as the graph-context
-    // Provider when a graph store is configured.
-    graphContext:
-      deps.graph !== undefined
-        ? createGraphContextProvider({ repo: deps.graph, chatModel: deps.chatModel })
-        : undefined,
+    graphContext: graphContextFor(deps, scope),
   })
   if (answer.isErr()) {
     throw new Error(`kl_ask_global: ${answer.error.message}`)

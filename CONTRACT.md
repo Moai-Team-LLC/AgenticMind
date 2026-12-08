@@ -223,8 +223,10 @@ Cards extracted from a source are typed too: a verbatim quote from evidence is
 `sourceTypes` keeps only sources of those types (materials without a source never
 match). `period` (`from`, `to`) filters on a revision's `occurredAt` (for a
 material without a source, the one its `kl_ingest` gave), falling back to when
-it was captured. The filters apply to passages, cards and graph context
-alike, before ranking. Search hits and citations gain the source fields
+it was captured. The filters apply to passages and cards alike, before
+ranking. Graph relations record no material they came from, so a scoped
+`kl_ask_global` is answered without graph context; an unscoped one keeps it,
+as before 1.12. Search hits and citations gain the source fields
 `sourceId`, `revisionId`, `sourceType`, `isCurrent`, `knowledgeType`,
 `occurredAt`, `sourceUrl`, `segmentRange`, `speaker`, `startMs`, `endMs`,
 `provenance` and `warnings` (null for a material without a source).
