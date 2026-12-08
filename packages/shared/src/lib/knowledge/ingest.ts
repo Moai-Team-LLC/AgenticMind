@@ -19,6 +19,8 @@ import {
   updateMaterialLifecycle,
 } from "@agenticmind/shared/database/query/knowledge/materials"
 import { isSupportedLanguage } from "@agenticmind/shared/database/schema/knowledge/_config"
+import { recordDocumentGuardFlags } from "@agenticmind/shared/lib/knowledge/document-guard-flags"
+import { makeFlagCollector } from "@agenticmind/shared/lib/knowledge/document-input"
 import { extractGraph } from "@agenticmind/shared/lib/knowledge/graphrag-extractor"
 import { indexMaterial } from "@agenticmind/shared/lib/knowledge/indexer"
 import { uploadManual } from "@agenticmind/shared/lib/knowledge/ingestion"
@@ -189,10 +191,19 @@ export const ingestText = (props: {
       let entities = 0
       let relations = 0
       if (props.graphragEnabled === true && props.graph !== undefined) {
+        const graphFlags = makeFlagCollector()
         const g = await extractGraph({
           materialId: material.id,
           materialTitle: material.title,
           body: text,
+          onGuardFlags: graphFlags.add,
+        })
+        await recordDocumentGuardFlags({
+          tx: props.tx,
+          materialId: material.id,
+          tool: "graphrag_extract",
+          body: text,
+          flags: graphFlags.flags(),
         })
         if (g.isOk()) {
           const up = await props.graph.upsertExtraction(g.value)

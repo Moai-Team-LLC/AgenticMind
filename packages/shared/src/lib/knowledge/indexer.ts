@@ -27,6 +27,8 @@ import {
 } from "@agenticmind/shared/lib/knowledge/cards-extractor"
 import { extractFromTables } from "@agenticmind/shared/lib/knowledge/cards-tabular"
 import { approxTokens, splitText } from "@agenticmind/shared/lib/knowledge/chunker"
+import { recordDocumentGuardFlags } from "@agenticmind/shared/lib/knowledge/document-guard-flags"
+import { makeFlagCollector } from "@agenticmind/shared/lib/knowledge/document-input"
 import {
   embedKnowledgeBatch,
   KNOWLEDGE_EMBEDDING_MODEL,
@@ -73,7 +75,19 @@ const runCardExtraction = async (props: IndexMaterialProps, body: string): Promi
     if (extras?.schema !== undefined && extras.tables !== undefined && extras.tables.length > 0) {
       items = extractFromTables(extras.tables, extras.schema)
     } else if (cardsEnabled === true) {
-      const extracted = await extractCards({ materialTitle: material.title, body })
+      const extractFlags = makeFlagCollector()
+      const extracted = await extractCards({
+        materialTitle: material.title,
+        body,
+        onGuardFlags: extractFlags.add,
+      })
+      await recordDocumentGuardFlags({
+        tx,
+        materialId: material.id,
+        tool: "cards_extract",
+        body,
+        flags: extractFlags.flags(),
+      })
       if (extracted.isErr()) {
         console.warn(`index: cards extract failed for ${material.id}: ${extracted.error.message}`)
         return
@@ -101,7 +115,15 @@ const runCardExtraction = async (props: IndexMaterialProps, body: string): Promi
     // them as candidates with the failure recorded.
     if (props.acceptanceEvaluator === true) {
       const failClosed = props.acceptanceFailClosed ?? isStrict(activeProfile())
-      const judged = await evaluateAcceptance(items, { failClosed })
+      const acceptFlags = makeFlagCollector()
+      const judged = await evaluateAcceptance(items, { failClosed, onGuardFlags: acceptFlags.add })
+      await recordDocumentGuardFlags({
+        tx,
+        materialId: material.id,
+        tool: "cards_accept",
+        body,
+        flags: acceptFlags.flags(),
+      })
       if (judged.isErr()) {
         console.warn(
           `index: acceptance evaluator failed for ${material.id}: ${judged.error.message}${failClosed ? " (cards kept as candidates)" : ""}`,

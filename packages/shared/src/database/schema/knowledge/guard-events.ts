@@ -19,7 +19,9 @@ const guardEvents = pgTable(
     actorUuid: text("actor_uuid"),
     /** The tool the block happened in (kl_ask_global, mem_write, …). */
     tool: text("tool").notNull(),
-    /** Injection | pii_redacted | rate_limited | output_leak | too_long */
+    /** Injection | pii_redacted | rate_limited | output_leak | too_long |
+     * <flag>_flagged (the gateway flagged a document it let through, e.g.
+     * injection_flagged; tool = cards_extract | cards_accept | graphrag_extract) */
     reason: text("reason").notNull(),
     /** Sha256 of the offending input — never the raw text. */
     inputHash: text("input_hash"),

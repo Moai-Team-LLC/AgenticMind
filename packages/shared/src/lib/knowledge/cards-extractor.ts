@@ -262,6 +262,8 @@ export type CardsExtractError = { readonly type: string; readonly message: strin
 export const extractCards = (props: {
   materialTitle: string
   body: string
+  /** Guard flags the gateway returned for this document (see document-guard-flags). */
+  onGuardFlags?: (flags: string[]) => void
 }): ResultAsync<CardInput[], CardsExtractError> => {
   const body = props.body.trim()
   if (body === "") {
@@ -279,6 +281,8 @@ export const extractCards = (props: {
         user: buildUserPrompt(props.materialTitle, body),
         schema: rawExtractionSchema,
         purpose: "knowledge cards extraction",
+        documentInput: true,
+        ...(props.onGuardFlags === undefined ? {} : { onGuardFlags: props.onGuardFlags }),
       })
       .map((raw) => validateExtraction(raw))
       .mapErr((e): CardsExtractError => {

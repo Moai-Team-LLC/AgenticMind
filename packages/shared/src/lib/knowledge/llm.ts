@@ -19,6 +19,10 @@ import {
   configuredEmbeddingModelId,
   embeddingsProvider,
 } from "@agenticmind/shared/lib/ai/embeddings"
+import {
+  DOCUMENT_INPUT_HEADERS,
+  guardFlagsFrom,
+} from "@agenticmind/shared/lib/knowledge/document-input"
 import { providerFamily } from "@agenticmind/shared/lib/knowledge/judge-model"
 import { addLlmUsage } from "@agenticmind/shared/lib/observability/llm-usage"
 import { Attr, recordChildSpan, SpanKind } from "@agenticmind/shared/lib/observability/trace"
@@ -181,8 +185,23 @@ export const completeKnowledgeJson = <T>(props: {
   /** Sampling temperature; defaults to 0 (deterministic) — see completeKnowledge. */
   temperature?: number
   purpose?: string
+  /**
+   * The user turn is a document handed over as data (a transcript to extract
+   * from), not a question. The gateway then tags an injection match instead of
+   * refusing the call (AgenticGateway ADR-0005). Extraction calls only.
+   */
+  documentInput?: boolean
+  /** Receives the guard flags the gateway returned for a document call (only when non-empty). */
+  onGuardFlags?: (flags: string[]) => void
 }) => {
   const purpose = props.purpose ?? "knowledge complete json"
+  const headers = props.documentInput === true ? { headers: { ...DOCUMENT_INPUT_HEADERS } } : {}
+  const reportFlags = (responseHeaders: Record<string, string> | undefined): void => {
+    const flags = guardFlagsFrom(responseHeaders)
+    if (flags.length > 0) {
+      props.onGuardFlags?.(flags)
+    }
+  }
   const model = props.model ?? KNOWLEDGE_CHAT_MODEL
   const temperature = props.temperature ?? 0
   const maxOutputTokens = aiSettings.CHAT_MAX_OUTPUT_TOKENS ?? DEFAULT_MAX_OUTPUT_TOKENS
@@ -191,25 +210,29 @@ export const completeKnowledgeJson = <T>(props: {
     pRetry(async (): Promise<unknown> => {
       const start = Date.now()
       if (nativeStructured) {
-        const { output, usage } = await generateText({
+        const { output, usage, response } = await generateText({
           model: chatModel(model),
           system: props.system,
           prompt: props.user,
           temperature,
           output: Output.object({ schema: props.schema }),
           maxOutputTokens,
+          ...headers,
         })
         recordLlmUsage("llm.complete.json", model, usage, start)
+        reportFlags(response?.headers)
         return output
       }
-      const { text, usage } = await generateText({
+      const { text, usage, response } = await generateText({
         model: chatModel(model),
         system: `${props.system}\n\nReturn a single valid JSON object only — no prose, no markdown fences.`,
         prompt: props.user,
         temperature,
         maxOutputTokens,
+        ...headers,
       })
       recordLlmUsage("llm.complete.json", model, usage, start)
+      reportFlags(response?.headers)
       return parseJsonObjectLoose(text)
     }, buildRetryOptions(purpose)),
     (error) => aiError(`Failed to complete json for ${purpose}`, error),
