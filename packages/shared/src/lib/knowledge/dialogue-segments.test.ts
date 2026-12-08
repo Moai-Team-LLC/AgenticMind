@@ -144,4 +144,56 @@ describe.skipIf(DB_URL === "")("dialogue citations (real Postgres)", () => {
     )
     expect((counts.rows[0] as { n: number }).n).toBe(0)
   })
+
+  it("an utterance timed in epoch milliseconds is stored and cited with its moment", async () => {
+    // The contract takes any safe integer; a recorder that stamps wall-clock time
+    // sends epoch milliseconds, far past a 32-bit column.
+    const at = 1_733_650_000_000
+    const word = `ze${randomUUID().replaceAll("-", "").slice(0, 10)}`
+    const out = await withTenant(db, TENANT, async (tx) =>
+      upsertSource(
+        { tx, actorUuid: randomUUID(), scopes: ["knowledge:write"] },
+        {
+          source: { sourceType: "meeting", externalId: `e-${randomUUID()}` },
+          revision: {
+            segments: [
+              seg("Interviewer", `The ${word} budget was approved on Monday.`, at, at + 2500),
+              seg("Respondent", "Agreed, with one change.", at + 2500, at + 4000),
+            ],
+          },
+        },
+      ),
+    )
+    if (out.outcome !== "accepted") {
+      throw new Error("expected accepted")
+    }
+    sources.push(out.sourceId)
+    await runIngestionTick(
+      {
+        db,
+        workerId: `test-${randomUUID()}`,
+        tenants: pendingJobTenants(db),
+        embed: (t: string[]) => okAsync(t.map(() => unit)),
+      },
+      50,
+    )
+    const job = await db.execute(
+      sql`select status, error_code from ingestion_jobs where material_id = ${out.materialId}::uuid`,
+    )
+    expect(job.rows[0]).toEqual({ status: "ready", error_code: null })
+    const cited = await withTenant(db, TENANT, async (tx) => {
+      const hits = (await searchChunksBm25({ tx, query: word, limit: 10 }))._unsafeUnwrap()
+      const ours = hits.filter((h) => h.materialId === out.materialId)
+      const segOf = await chunkSegmentsFor(
+        tx,
+        ours.map((h) => h.chunkId),
+      )
+      return ours.map((h) => segOf(h.chunkId))
+    })
+    expect(cited.length, `hits: ${cited.length}`).toBeGreaterThan(0)
+    for (const c of cited) {
+      expect(c.startMs).toBe(at)
+      expect(c.endMs).toBe(at + 4000)
+    }
+  })
 })

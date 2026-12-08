@@ -65,7 +65,7 @@ import {
 } from "@agenticmind/shared/lib/knowledge/indexer"
 import { embedKnowledgeBatch } from "@agenticmind/shared/lib/knowledge/llm"
 import { sanitizeForText } from "@agenticmind/shared/lib/knowledge/sanitize"
-import { safeErrorSummary } from "@agenticmind/shared/lib/observability/safe-error"
+import { safeErrorSummary, sqlstateOf } from "@agenticmind/shared/lib/observability/safe-error"
 
 /** What a job's payload carries (set when the job is created). */
 export type IngestionPayload = {
@@ -109,6 +109,9 @@ export const INGESTION_ERROR_MESSAGES: Record<string, string> = {
   cards_failed: "Extracting knowledge cards failed; the passages are searchable.",
   graph_failed: "Extracting the knowledge graph failed; the passages are searchable.",
   attempts_exhausted: "The job was interrupted too many times.",
+  invalid_content:
+    "The content holds a value the index cannot store (out of range or malformed); " +
+    "retrying the same content will not help.",
   internal: "Indexing failed on an unexpected error.",
 }
 
@@ -339,6 +342,9 @@ const runStage = async (
   return {}
 }
 
+/** A Postgres data exception (SQLSTATE class 22) anywhere on the error's cause chain. */
+const isDataException = (error: unknown): boolean => sqlstateOf(error)?.startsWith("22") === true
+
 const settleFailure = async (
   deps: IngestionRunnerDeps,
   job: IngestionJobSelect,
@@ -348,8 +354,10 @@ const settleFailure = async (
     error instanceof StageError
       ? error
       : new StageError(
-          "internal",
-          true,
+          // SQLSTATE class 22 (data exception: out of range, wrong vector size, bad
+          // encoding) fails the same way on every attempt with the same content.
+          isDataException(error) ? "invalid_content" : "internal",
+          !isDataException(error),
           String((error as { message?: unknown } | null)?.message ?? error),
         )
   // Never the message: a driver error carries the query parameters (tenant text),

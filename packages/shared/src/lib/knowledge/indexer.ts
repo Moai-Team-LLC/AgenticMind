@@ -38,7 +38,12 @@ import { sanitizeForText } from "@agenticmind/shared/lib/knowledge/sanitize"
 import { activeProfile, isStrict } from "@agenticmind/shared/lib/profile"
 import { ResultAsync } from "neverthrow"
 
-export type IndexError = { readonly type: "index_error"; readonly message: string }
+export type IndexError = {
+  readonly type: "index_error"
+  readonly message: string
+  /** The driver error behind a failed write, so a caller can read its SQLSTATE. */
+  readonly cause?: unknown
+}
 
 export type IndexMaterialProps = {
   tx: Transaction
@@ -57,9 +62,8 @@ export type IndexMaterialProps = {
   acceptanceFailClosed?: boolean
 }
 
-const indexError = (message: string): IndexError => {
-  return { type: "index_error", message }
-}
+const indexError = (message: string, cause?: unknown): IndexError =>
+  cause === undefined ? { type: "index_error", message } : { type: "index_error", message, cause }
 
 const markFailed = async (tx: Transaction, id: string, reason: string): Promise<void> => {
   await updateMaterialStatus({ tx, id, status: "failed", errorMessage: reason })
@@ -460,7 +464,7 @@ export const persistChunkItems = async (
     ftsConfig: material.ftsConfig,
   })
   if (persisted.isErr()) {
-    throw indexError(`persist: ${persisted.error.message}`)
+    throw indexError(`persist: ${persisted.error.message}`, persisted.error.originalError)
   }
   const status = await updateMaterialStatus({ tx, id: material.id, status: "embedded" })
   if (status.isErr()) {

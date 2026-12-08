@@ -1290,13 +1290,13 @@
         },
         "start_ms": {
           "name": "start_ms",
-          "type": "integer",
+          "type": "bigint",
           "primaryKey": false,
           "notNull": false
         },
         "end_ms": {
           "name": "end_ms",
-          "type": "integer",
+          "type": "bigint",
           "primaryKey": false,
           "notNull": false
         },

@@ -4,6 +4,7 @@ import { tsvector } from "@agenticmind/shared/database/schema/knowledge/_types"
 import { materials } from "@agenticmind/shared/database/schema/knowledge/materials"
 import { sql } from "drizzle-orm"
 import {
+  bigint,
   index,
   integer,
   pgTable,
@@ -41,8 +42,10 @@ const chunks = pgTable(
      * time span, and the speaker when all of them share one. Null otherwise. */
     segmentFrom: integer("segment_from"),
     segmentTo: integer("segment_to"),
-    startMs: integer("start_ms"),
-    endMs: integer("end_ms"),
+    // bigint: the contract caps startMs/endMs only at a safe integer, so an
+    // epoch-ms timestamp is a valid value and must not overflow at indexing.
+    startMs: bigint("start_ms", { mode: "number" }),
+    endMs: bigint("end_ms", { mode: "number" }),
     speaker: text("speaker"),
     ftsConfig: text("fts_config").notNull().default("simple"),
     // Computed at insert-time in database/query/knowledge/chunks.ts (invariant moved to repo layer)

@@ -288,6 +288,21 @@ describe.skipIf(DB_URL === "")("background ingestion (real Postgres)", () => {
     expect(failed.error_message).not.toContain("secret-detail")
   })
 
+  it("content the index cannot store fails at once instead of retrying", async () => {
+    const out = (await ingest({ async: true }))._unsafeUnwrap()
+    track(out.materialId)
+    // A vector of the wrong size: Postgres rejects it as a data exception
+    // (SQLSTATE 22000), the same way on every attempt.
+    const wrongSize = (texts: string[]) => okAsync(texts.map(() => [1, 0]))
+    await runIngestionTick(runner({ embed: wrongSize }), 50)
+    const j = await job(out.jobId ?? "")
+    expect(j.status).toBe("failed")
+    expect(j.attempts).toBe(1)
+    expect(j.error_code).toBe("invalid_content")
+    expect(j.error_message).toBe(INGESTION_ERROR_MESSAGES.invalid_content)
+    expect((await count("chunks", out.materialId)).n).toBe(0)
+  })
+
   it("a card failure after the passages exist keeps them searchable and says so", async () => {
     const out = (await ingest({ async: true, cardsEnabled: true }))._unsafeUnwrap()
     track(out.materialId)
