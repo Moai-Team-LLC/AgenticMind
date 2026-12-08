@@ -5,8 +5,9 @@
  * background ingestion jobs (jobs/ingestion/worker.ts). Durable scheduling lives
  * in Postgres itself — there is no separate queue or message broker to run.
  *
- * Sweeps and ingestion jobs touch only the tenants in WORKER_TENANTS (default:
- * the default tenant).
+ * Sweeps touch only the tenants in WORKER_TENANTS (default: the default
+ * tenant). Ingestion jobs run for every tenant that can have queued one: the
+ * allow-list, every tenant that holds or held a token, and MCP_API_KEY_TENANT.
  */
 
 import { enforceDbRoleGuard, ROLE_GUARD_EXIT_CODE } from "@agenticmind/shared/database/role-guard"
@@ -18,6 +19,10 @@ import { initTracing } from "@/tracing"
 // The allow-list is configuration of this app, read at its composition root.
 // oxlint-disable-next-line node/no-process-env
 const tenants = parseWorkerTenants(process.env.WORKER_TENANTS)
+// The static key's tenant has no token row; its ingestion jobs are served too.
+// oxlint-disable-next-line node/no-process-env
+const rawKeyTenant = process.env.MCP_API_KEY_TENANT?.trim()
+const staticKeyTenant = rawKeyTenant === undefined || rawKeyTenant === "" ? undefined : rawKeyTenant
 if (!tenants.ok) {
   console.error(`refusing to start: ${tenants.reason}`)
   process.exit(ROLE_GUARD_EXIT_CODE)
@@ -72,7 +77,7 @@ const scheduler = startKnowledgeFeedbackScheduler(tenants.tenants)
 const driftScheduler = startAssuranceDriftScheduler(tenants.tenants)
 const hitlExpiryScheduler = startHitlExpiryScheduler()
 const hitlResumeScheduler = startHitlResumeScheduler()
-const ingestionScheduler = startIngestionScheduler(tenants.tenants)
+const ingestionScheduler = startIngestionScheduler(tenants.tenants, staticKeyTenant)
 
 const shutdown = (): void => {
   console.log(`[WORKER] ${new Date().toISOString()}: shutting down…`)

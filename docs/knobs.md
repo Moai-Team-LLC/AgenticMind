@@ -121,7 +121,7 @@ sources is flagged (`staleSourcesOnly`, status → `needs_review`).
 | `DATABASE_APP_ROLE` | unset | Downgrades each request transaction to a least-privilege Postgres role via `SET LOCAL ROLE`, so row-level security is enforced even on an owner/superuser connection. Set this whenever you rely on tenant isolation. |
 | `AGENTICMIND_REQUIRE_RLS` | `1` in the images | `1` runs the boot role guard: the server and the worker refuse to start (exit 78) unless the runtime login is not a superuser or BYPASSRLS, belongs to `DATABASE_APP_ROLE`, owns no table, has an empty default tenant, and every tenant table is under RLS. `0` for a single-tenant install that logs in as the owner. An empty value is refused. |
 | `MCP_API_KEY_TENANT` | unset | The tenant a static `MCP_API_KEY` request runs in. Without it every static-key tool call is refused (`unauthorized: token has no tenant`). Single-tenant installs set `00000000-0000-0000-0000-000000000000`. |
-| `WORKER_TENANTS` | default tenant | Comma-separated tenant UUIDs the worker may sweep, intersected with the tenants that hold active tokens. Empty or malformed refuses to start. Assurance drift runs for the default tenant only. |
+| `WORKER_TENANTS` | default tenant | Comma-separated tenant UUIDs the worker may sweep, intersected with the tenants that hold active tokens. Empty or malformed refuses to start. Assurance drift runs for the default tenant only. Ingestion jobs are not limited by it: they run for every tenant that holds or held a token and for `MCP_API_KEY_TENANT` (pass it to the worker too when the static key has its own tenant). |
 
 Tenant scoping itself is automatic: a token carries a tenant, every request runs in
 its tenant context, and RLS policies enforce isolation on read and write. See the

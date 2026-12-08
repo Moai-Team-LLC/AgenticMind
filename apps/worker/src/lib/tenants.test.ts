@@ -4,10 +4,14 @@ import "@agenticmind/shared/lib/knowledge/_test-env"
 import type * as RtRoleHelper from "@agenticmind/shared/database/_test-rt-role"
 import type { Transaction } from "@agenticmind/shared/database/client"
 
-import { createClient } from "@agenticmind/shared/database/client"
+import { createClient, withTenant } from "@agenticmind/shared/database/client"
+import { EMBEDDING_DIMENSIONS } from "@agenticmind/shared/database/schema/knowledge/_config"
 import { DEFAULT_TENANT_ID } from "@agenticmind/shared/database/schema/knowledge/_tenant"
+import { runIngestionTick } from "@agenticmind/shared/lib/knowledge/ingestion-runner"
+import { upsertSource } from "@agenticmind/shared/lib/knowledge/source-upsert"
 import { databaseSettings } from "@agenticmind/shared/settings/database-settings"
 import { sql } from "drizzle-orm"
+import { okAsync } from "neverthrow"
 import { randomUUID } from "node:crypto"
 import { Pool } from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
@@ -18,6 +22,7 @@ import type * as FeedbackHandler from "@/jobs/knowledge-feedback/handler"
 import {
   assuranceTenants,
   parseWorkerTenants,
+  resolveIngestionTenants,
   resolveSweepTenants,
   runUnderXactLock,
   workerTenantsLine,
@@ -109,8 +114,17 @@ describe.skipIf(DB_URL === "")("worker sweeps per tenant (live database)", () =>
     )
   }, 30_000)
 
+  const sourcesToDrop: string[] = []
+
   afterAll(async () => {
     ;(databaseSettings as { DATABASE_APP_ROLE?: string }).DATABASE_APP_ROLE = savedAppRole
+    for (const id of sourcesToDrop) {
+      await admin.query(
+        "delete from materials where id in (select material_id from source_revisions where source_id = $1::uuid)",
+        [id],
+      )
+      await admin.query("delete from knowledge_sources where id = $1::uuid", [id])
+    }
     await admin.query("delete from mcp_tokens where jti = any($1::text[])", [jtis])
     await admin.query("delete from guard_events where reason = $1", [MARKER])
     await (rtDb as unknown as { $client: Pool }).$client.end()
@@ -290,5 +304,61 @@ describe.skipIf(DB_URL === "")("worker sweeps per tenant (live database)", () =>
       ran: true,
       value: "third",
     })
+  })
+
+  it("ingestion serves every tenant that holds or held a token, with WORKER_TENANTS unset", async () => {
+    const allow = parseWorkerTenants(undefined)
+    if (!allow.ok) {
+      throw new Error(allow.reason)
+    }
+    const D = randomUUID()
+    const served = await resolveIngestionTenants(rtDb, allow.tenants, D.toUpperCase())
+    expect(served, `served: ${served.join(", ")}`).toEqual(
+      expect.arrayContaining([DEFAULT_TENANT_ID, A, B, C, D]),
+    )
+    // Control: the sweeps stay on the allow-list.
+    expect(await resolveSweepTenants(rtDb, allow.tenants)).toEqual([DEFAULT_TENANT_ID])
+    // A malformed static key tenant is not served (the server refuses it anyway).
+    expect(await resolveIngestionTenants(rtDb, allow.tenants, "not-a-uuid")).not.toContain(
+      "not-a-uuid",
+    )
+  })
+
+  it("a source revision of a tenant outside WORKER_TENANTS is indexed by the default worker", async () => {
+    const allow = parseWorkerTenants(undefined)
+    if (!allow.ok) {
+      throw new Error(allow.reason)
+    }
+    const unit = Array.from({ length: EMBEDDING_DIMENSIONS }, (_v, i) => (i === 0 ? 1 : 0))
+    const embed = (texts: string[]) => okAsync(texts.map(() => unit))
+    const up = await withTenant(rtDb, B, async (tx) =>
+      upsertSource(
+        { tx, actorUuid: randomUUID(), scopes: ["knowledge:read", "knowledge:write"] },
+        {
+          source: { sourceType: "meeting", externalId: `worker-${randomUUID()}` },
+          revision: { text: `${MARKER} accepted work of tenant B` },
+        },
+      ),
+    )
+    if (up.outcome !== "accepted") {
+      throw new Error(`expected accepted, got ${up.outcome}`)
+    }
+    sourcesToDrop.push(up.sourceId)
+    await runIngestionTick(
+      {
+        db: rtDb,
+        workerId: `worker-test-${randomUUID()}`,
+        tenants: async () => resolveIngestionTenants(rtDb, allow.tenants),
+        embed,
+      },
+      50,
+    )
+    const job = await admin.query<{ status: string; current: string | null }>(
+      `select j.status, s.current_revision_id::text as current
+       from ingestion_jobs j join knowledge_sources s on s.id = j.source_id
+       where j.id = $1::uuid`,
+      [up.jobId],
+    )
+    expect(job.rows[0]).toEqual({ status: "ready", current: up.revisionId })
   })
 })
