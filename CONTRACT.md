@@ -102,7 +102,9 @@ Schema snapshot (`__contract__/source-tools.schema.json`).
 - The principal that creates a source owns it. Another writer may not update or
   hide it; `knowledge:admin` may.
 - Materials ingested without a source stay as they are: no source is assigned to
-  them after the fact, and they count as `canonical` and always current.
+  them after the fact, and they are always current. They count as `canonical`
+  and are dated by their ingest unless `kl_ingest` gave them a `knowledgeType`
+  or an `occurredAt` (below).
 
 ### `kl_upsert_source`
 
@@ -219,8 +221,9 @@ Cards extracted from a source are typed too: a verbatim quote from evidence is
 | `history` | current and superseded (`isCurrent`) | all, each labelled | all, labelled |
 
 `sourceTypes` keeps only sources of those types (materials without a source never
-match). `period` (`from`, `to`) filters on a revision's `occurredAt`, falling back
-to when it was captured. The filters apply to passages, cards and graph context
+match). `period` (`from`, `to`) filters on a revision's `occurredAt` (for a
+material without a source, the one its `kl_ingest` gave), falling back to when
+it was captured. The filters apply to passages, cards and graph context
 alike, before ranking. Search hits and citations gain the source fields
 `sourceId`, `revisionId`, `sourceType`, `isCurrent`, `knowledgeType`,
 `occurredAt`, `sourceUrl`, `segmentRange`, `speaker`, `startMs`, `endMs`,
@@ -234,6 +237,13 @@ with the text as a revision and answers that envelope plus `materialId`.
 `source` and `idempotencyKey` are two idempotency mechanisms and cannot be
 combined: a call that sets both is refused. `cards: false` switches card
 extraction off on the `source` path too.
+Without `source`, `occurredAt` (when the recorded event happened, e.g. the
+meeting) and `knowledgeType` (default `canonical`) describe the material:
+`period` and `mode` treat it as they treat a source revision, and its hits and
+citations carry both. A repeated `idempotencyKey` fills either one the material
+does not have yet and never rewrites one, so a corpus delivered before 1.12 can
+be dated by delivering it again. With `source` both are refused: the source and
+its revisions carry them.
 `async: true` returns at once with `materialId`, `jobId` and
 `ingestionStatus: "queued"`. Without `source`, the result keeps the 1.11 fields —
 `status` is still the **material's** status (`embedded` once its passages are

@@ -46,6 +46,12 @@ const materials = pgTable(
     createdBy: text("created_by"),
     errorMessage: text("error_message"),
     metadata: jsonb("metadata"),
+    /** A material without a source: when the recorded event happened (kl_ingest
+     * occurredAt). Null = unknown; a source revision carries its own. */
+    occurredAt: timestamp("occurred_at", { withTimezone: true }),
+    /** A material without a source: what it stands for (kl_ingest knowledgeType).
+     * Null = canonical; a source carries its own. */
+    knowledgeType: text("knowledge_type"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .default(sql`now()`)
       .notNull(),

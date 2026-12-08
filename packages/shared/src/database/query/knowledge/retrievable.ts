@@ -46,14 +46,19 @@ export const retrievableMaterial = (
         )`,
   ]
   if (scope.mode === "current") {
-    // Canonical knowledge only (a material without a source counts as canonical), active lifecycle.
+    // Canonical knowledge only, active lifecycle. A material without a source is
+    // canonical unless its ingest said otherwise (materials.knowledge_type).
     conditions.push(sql`not exists (
       select 1 from source_revisions r
       join knowledge_sources s on s.id = r.source_id
       where r.material_id = ${materialId} and s.knowledge_type <> 'canonical'
     )`)
     conditions.push(
-      sql`exists (select 1 from materials m where m.id = ${materialId} and m.lifecycle = 'active')`,
+      sql`exists (
+        select 1 from materials m
+        where m.id = ${materialId} and m.lifecycle = 'active'
+          and coalesce(m.knowledge_type, 'canonical') = 'canonical'
+      )`,
     )
   }
   if (scope.sourceTypes !== undefined && scope.sourceTypes.length > 0) {
@@ -70,9 +75,10 @@ export const retrievableMaterial = (
   const from = scope.period?.from
   const to = scope.period?.to
   if (from !== undefined || to !== undefined) {
-    // When the recorded event happened; else when it was captured.
+    // When the recorded event happened (the revision's, or a sourceless
+    // material's own); else when it was captured.
     const when = sql`(
-      select coalesce(r.occurred_at, r.captured_at, m.created_at)
+      select coalesce(r.occurred_at, m.occurred_at, r.captured_at, m.created_at)
       from materials m left join source_revisions r on r.material_id = m.id
       where m.id = ${materialId}
       limit 1

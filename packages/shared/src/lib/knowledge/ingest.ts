@@ -16,7 +16,10 @@ import type { extractCards } from "@agenticmind/shared/lib/knowledge/cards-extra
 import type { GraphStore } from "@agenticmind/shared/lib/knowledge/graph-store"
 import type { IngestionPayload } from "@agenticmind/shared/lib/knowledge/ingestion-runner"
 import type { embedKnowledgeBatch } from "@agenticmind/shared/lib/knowledge/llm"
-import type { IngestionStatus } from "@agenticmind/shared/lib/knowledge/source-contract"
+import type {
+  IngestionStatus,
+  KnowledgeType,
+} from "@agenticmind/shared/lib/knowledge/source-contract"
 import type { Lifecycle } from "@agenticmind/shared/lib/knowledge/source-trust"
 
 import {
@@ -26,6 +29,7 @@ import {
   requeueFailedIngestionJob,
 } from "@agenticmind/shared/database/query/knowledge/ingestion-jobs"
 import {
+  fillMaterialDescriptors,
   findMaterialsByIdempotencyKey,
   getMaterial,
   getMaterialStats,
@@ -109,6 +113,10 @@ export type IngestTextProps = {
   trustTier?: number
   /** Makes the call idempotent per tenant; see IDEMPOTENCY_KEY_PATTERN. */
   idempotencyKey?: string
+  /** No source: when the recorded event happened (period filters by it). */
+  occurredAt?: string
+  /** No source: what the content stands for; omitted = canonical. */
+  knowledgeType?: KnowledgeType
   /** The principal ingesting (JWT subject); owns the job, recorded on the material. */
   createdBy?: string | null
   /** Store the material and return at once; a background job indexes it. */
@@ -119,6 +127,22 @@ export type IngestTextProps = {
   /** Overrides for tests. */
   embed?: typeof embedKnowledgeBatch
   extractCards?: typeof extractCards
+}
+
+/** Stores occurredAt / knowledgeType where the material has none yet. */
+const fillDescriptors = async (props: IngestTextProps, materialId: string): Promise<void> => {
+  if (props.occurredAt === undefined && props.knowledgeType === undefined) {
+    return
+  }
+  const filled = await fillMaterialDescriptors({
+    tx: props.tx,
+    id: materialId,
+    occurredAt: props.occurredAt,
+    knowledgeType: props.knowledgeType,
+  })
+  if (filled.isErr()) {
+    throw ingestError(`descriptors: ${filled.error.message}`)
+  }
 }
 
 const createMaterialRow = async (props: IngestTextProps, ftsConfig: string) => {
@@ -141,6 +165,8 @@ const createMaterialRow = async (props: IngestTextProps, ftsConfig: string) => {
     throw ingestError(`upload: ${mat.error.message}`)
   }
   const material = mat.value
+
+  await fillDescriptors(props, material.id)
 
   if (props.idempotencyKey !== undefined) {
     const keyed = await mergeMaterialMetadata({
@@ -199,7 +225,11 @@ const readBack = async (
  * The lock is released when the caller's transaction ends. A material whose
  * indexing continues in a background job reports that job.
  */
-const claimIdempotencyKey = async (tx: Transaction, key: string): Promise<IngestResult | null> => {
+const claimIdempotencyKey = async (
+  props: IngestTextProps,
+  key: string,
+): Promise<IngestResult | null> => {
+  const { tx } = props
   await tx.execute(
     sql`select pg_advisory_xact_lock(hashtextextended(coalesce(current_setting('app.current_tenant', true), '') || ':' || ${key}, 0))`,
   )
@@ -210,6 +240,13 @@ const claimIdempotencyKey = async (tx: Transaction, key: string): Promise<Ingest
   const earlier = found.value[0]
   if (earlier === undefined) {
     return null
+  }
+  // A repeat may date a material delivered before it could say when (fill only).
+  if (
+    (earlier.occurredAt === null && props.occurredAt !== undefined) ||
+    (earlier.knowledgeType === null && props.knowledgeType !== undefined)
+  ) {
+    await fillDescriptors(props, earlier.id)
   }
   const stats = await getMaterialStats({ tx, id: earlier.id })
   if (stats.isErr()) {
@@ -559,7 +596,7 @@ export const ingestText = (props: IngestTextProps): ResultAsync<IngestResult, In
       if (!IDEMPOTENCY_KEY_PATTERN.test(key)) {
         throw ingestError("idempotencyKey must be 1-200 chars of [A-Za-z0-9:._#-]")
       }
-      const earlier = await claimIdempotencyKey(props.tx, key)
+      const earlier = await claimIdempotencyKey(props, key)
       if (earlier !== null) {
         return earlier
       }

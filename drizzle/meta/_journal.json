@@ -169,6 +169,13 @@
       "when": 1796725038740,
       "tag": "0023_ingestion_jobs_force_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796725679175,
+      "tag": "0024_material_occurred_at",
+      "breakpoints": true
     }
   ]
 }

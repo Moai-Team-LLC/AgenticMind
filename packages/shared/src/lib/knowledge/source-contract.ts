@@ -121,6 +121,14 @@ export const ingestSourceField = z.object({
   knowledgeType: z.enum(KNOWLEDGE_TYPES).optional(),
 })
 
+/** What kl_ingest may say from 1.12.0 about content it stores without a source. */
+export const ingestDescriptorFields = {
+  /** When the recorded event happened (a meeting's date); `period` filters by it. */
+  occurredAt: isoInstant.optional(),
+  /** What the content stands for; omitted = canonical (`mode: "current"` keeps canonical only). */
+  knowledgeType: z.enum(KNOWLEDGE_TYPES).optional(),
+}
+
 /** Extra fields kl_forget accepts from 1.12.0 (retract a source). */
 export const forgetSourceFields = {
   /** With `sourceType`, `id` is the source's external ID within that type. */

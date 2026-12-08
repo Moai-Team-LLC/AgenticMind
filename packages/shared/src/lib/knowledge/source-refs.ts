@@ -11,6 +11,7 @@ import type { sourceRef } from "@agenticmind/shared/lib/knowledge/source-contrac
 import type * as z from "zod"
 
 import { segmentsForChunks } from "@agenticmind/shared/database/query/knowledge/chunks"
+import { materialDescriptors } from "@agenticmind/shared/database/query/knowledge/materials"
 import { sourceRefsForMaterials } from "@agenticmind/shared/database/query/knowledge/sources"
 
 export type SourceRef = z.infer<typeof sourceRef>
@@ -53,6 +54,19 @@ export const sourceRefsFor = async (
       sourceUrl: r.sourceUrl,
       provenance: (r.provenance ?? null) as SourceRef["provenance"],
       warnings: Array.isArray(r.warnings) ? (r.warnings as string[]) : [],
+    })
+  }
+  // A material without a source may still say when it happened and what it is.
+  const sourceless = [...new Set(materialIds)].filter((id) => !byMaterial.has(id))
+  const described = await materialDescriptors({ tx, materialIds: sourceless })
+  if (described.isErr()) {
+    throw new Error(`source refs: ${described.error.message}`)
+  }
+  for (const d of described.value) {
+    byMaterial.set(d.id, {
+      ...NO_SOURCE_REF,
+      knowledgeType: (d.knowledgeType ?? "canonical") as SourceRef["knowledgeType"],
+      occurredAt: d.occurredAt === null ? null : d.occurredAt.toISOString(),
     })
   }
   return (materialId) => byMaterial.get(materialId) ?? NO_SOURCE_REF

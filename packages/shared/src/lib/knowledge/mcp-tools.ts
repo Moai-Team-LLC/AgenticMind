@@ -83,6 +83,7 @@ import { hasScope } from "@agenticmind/shared/lib/knowledge/mcp-scopes"
 import { createGraphContextProvider } from "@agenticmind/shared/lib/knowledge/qaplan"
 import {
   forgetSourceFields,
+  ingestDescriptorFields,
   ingestSourceField,
   klGetIngestionStatusInput,
   klReadSourceInput,
@@ -685,6 +686,8 @@ export const klIngestInput = z.object({
   /** Make the ingest idempotent: the same source + content is a no-op, changed
    * content becomes a new revision (the kl_upsert_source path). */
   source: ingestSourceField.optional(),
+  /** Without `source`: when the event happened and what the content stands for. */
+  ...ingestDescriptorFields,
   /** true: return at once with a job id (see kl_get_ingestion_status). false:
    * answer within the request's time cap, the rest in a background job.
    * Omitted: run inline, as in 1.11. */
@@ -728,6 +731,14 @@ export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestI
     )
   }
   await enforceGuards(deps, "kl_ingest", `${args.title} ${args.text.slice(0, 2000)}`)
+  if (
+    args.source !== undefined &&
+    (args.occurredAt !== undefined || args.knowledgeType !== undefined)
+  ) {
+    throw new Error(
+      "kl_ingest: with 'source', set knowledgeType in 'source'; occurredAt is for an ingest without a source (use kl_upsert_source for a dated revision)",
+    )
+  }
   const identity = args.source
   if (identity !== undefined) {
     // Idempotent ingest: the kl_upsert_source path, with the text as the revision.
@@ -764,6 +775,8 @@ export const klIngest = async (deps: McpToolDeps, args: z.infer<typeof klIngestI
     lifecycle: args.lifecycle,
     trustTier: args.trustTier,
     idempotencyKey: args.idempotencyKey,
+    occurredAt: args.occurredAt,
+    knowledgeType: args.knowledgeType,
     createdBy: deps.actorUuid ?? null,
     ...ingestRunMode(args),
   })
@@ -1327,7 +1340,7 @@ export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_ingest",
     description:
-      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status.",
+      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status. Without `source`, `occurredAt` (when the event happened) and `knowledgeType` (canonical | evidence | inference) let `period` and `mode` apply to the content.",
     inputSchema: klIngestInput,
   },
   {
