@@ -17,7 +17,7 @@ snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 | `kl_get_material` | `knowledge:read` | `id` | — |
 | `kl_graph_neighbors` | `knowledge:read` | `materialId` | `limit` |
 | `kl_signal` | `knowledge:signal` | `askId`, `signal` | `strength`, `note` |
-| `kl_ingest` | `knowledge:write` | `title`, `text` | `language`, `lifecycle`, `trustTier`, `idempotencyKey`, `cards`, `source`, `async` |
+| `kl_ingest` | `knowledge:write` | `title`, `text` | `language`, `lifecycle`, `trustTier`, `idempotencyKey`, `cards`, `source`, `async`, `occurredAt`, `knowledgeType` |
 | `kl_material_by_key` | `knowledge:read` | `key` | — |
 | `kl_compile_skill` | `knowledge:write` | `target` | `name`, `query`, `limit`, `version` |
 | `kl_forget` | `knowledge:admin` | `id` | `sourceType`, `connectionId`, `reason` |
