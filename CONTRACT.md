@@ -5,7 +5,7 @@ the set of MCP **tool names**, their **input schemas**, and the **scopes** they
 require. It is surfaced to clients as `serverInfo.version` and guarded in CI by a
 snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 
-**Current version: `1.12.0`** (see `MCP_CONTRACT_VERSION` in
+**Current version: `1.13.0`** (see `MCP_CONTRACT_VERSION` in
 `packages/shared/src/lib/knowledge/mcp-tools.ts`).
 
 ## Tools
@@ -62,6 +62,13 @@ whether cards are on at all. The result carries `existed` and `cardCount`.
 
 ### Changes
 
+- **1.13.0** — `kl_ingest` results gain `occurredAtFilled` (a repeated
+  `idempotencyKey` with `occurredAt` dates a material stored without a date);
+  `kl_ask_global` answers can carry the status `unverified` (below) and are
+  written in the language of the question; a period named in the words of a
+  `kl_search` query or a `kl_ask_global` question puts the material dated inside
+  it first (answers carry `inferredPeriod`). No input changes: a 1.12 call parses
+  to exactly what it sent.
 - **1.12.0** — sources and revisions (below): new tools `kl_upsert_source`,
   `kl_get_ingestion_status`, `kl_read_source`, `kl_set_source_availability`;
   `kl_search` / `kl_ask_global` gain `mode`, `sourceTypes`, `period`; `kl_ingest`
@@ -233,6 +240,18 @@ hits and citations gain the source fields
 `occurredAt`, `sourceUrl`, `segmentRange`, `speaker`, `startMs`, `endMs`,
 `provenance` and `warnings` (null for a material without a source).
 
+A period named in the words of a `kl_search` query or a `kl_ask_global`
+question (1.13.0) — a date or a day range with a month name ("13–15 ноября",
+"10 серпня", "November 13"), an ISO or dotted date, a month after a preposition
+("в ноябре", "у листопаді", "in November"), today, yesterday, this or last week
+or month, in Russian, Ukrainian or English — is a preference, not a filter,
+when the call passes no `period` of its own: the hits and sources dated inside
+it (by the rule above) are retrieved on their own and put first, and the rest
+follow. A date without a year is its latest occurrence not after the call. The
+answer then carries `inferredPeriod` (`from`, `to`, whole UTC days), the prompt
+tells the model which period was asked about, and the answer cache is neither
+read nor written (it cannot tell one day from the next).
+
 ### `kl_ingest` with `source` or `async`
 
 `source` (`sourceType`, `externalId`, `connectionId`, `sourceUrl`,
@@ -246,8 +265,12 @@ meeting) and `knowledgeType` (default `canonical`) describe the material:
 `period` and `mode` treat it as they treat a source revision, and its hits and
 citations carry both. A repeated `idempotencyKey` fills either one the material
 does not have yet and never rewrites one, so a corpus delivered before 1.12 can
-be dated by delivering it again. With `source` both are refused: the source and
-its revisions carry them.
+be dated by delivering it again. Such a repeat re-indexes nothing (no passage,
+embedding, card or job is added) and, when it carries `occurredAt`, its result
+reports `occurredAtFilled`: `true` when the date was stored by this call, `false`
+when the material already had one (kept as it was). The key is looked up in the
+caller's tenant only. With `source` both are refused: the source and its
+revisions carry them.
 `async: true` returns at once with `materialId`, `jobId` and
 `ingestionStatus: "queued"`. Without `source`, the result keeps the 1.11 fields —
 `status` is still the **material's** status (`embedded` once its passages are
@@ -306,11 +329,39 @@ The contract above freezes tool **inputs** (names, fields, required, scopes). To
 **outputs** are additive-only and not version-gated: new fields may be added to a
 result envelope at any time, and clients must ignore unknown ones. For example,
 `kl_ask_global` answers carry a `status` to gate on — `supported`, `partial`,
-`unsupported`, `conflicted` or `needs_review` — and the Tier-A faithfulness signals
+`unsupported`, `conflicted`, `needs_review` or `unverified` — and the Tier-A faithfulness signals
 behind it — `groundedness` (0..1 fraction of claim-sentences with a resolving
 citation), `unsupportedClaims`, and `abstained` — alongside `citations`; and `mem_recall` annotates beliefs with
 `contested` + `effectiveConfidence`. These are advisory: an agent may gate on them,
-but their presence never breaks a client that ignores them.
+but their presence never breaks a client that ignores them. Only `supported`
+means the answer was checked: a client must treat any other `status` — including
+a value it does not know, since new ones arrive in MINOR versions — as not
+verified, never as `supported`.
+
+`unverified` (1.13.0): every claim of the answer is cited, but the semantic
+faithfulness judge this deployment configured (Tier B) gave no verdict — the
+call failed, timed out, returned an unreadable reply, or judged no claim. Such
+an answer is never served from or written to the answer cache. The judge and
+the contested-sources check share one limit: at most 8 s, and never past the
+request deadline (20 s after the ask starts, minus 1.5 s for the response). A
+client should allow `kl_ask_global` at least 25 s; within that a hung judge
+yields an `unverified` answer, not a timeout. A deployment
+without the judge never returns `unverified`; its fully cited answers stay
+`supported`. A deployment whose answer policy requires semantic verification
+keeps marking these answers `needs_review` (or refusing them) as before.
+
+The answer is written in the language of the question. A question with at
+least one Cyrillic word of two or more letters is a Cyrillic question, however
+many Latin product names or acronyms it carries (unless every Cyrillic word is a
+capitalised name inside a Latin sentence: "What did Алекс decide?"). Outside
+quoted text, a Cyrillic question is answered in Russian when it has a letter only
+Russian has (ы, э, ё, ъ) or a common word only Russian has (что, какой, кто …),
+and in Ukrainian when it has a letter only Ukrainian has (і, ї, є, ґ), an
+apostrophe inside a word, or a common word only Ukrainian has (що, який, хто …);
+without such a sign, and for any other question, the model answers in the
+question's own language. A cached answer is served only to a question of the
+same script and the same detected language: an answer cached for a Latin
+question is never served to a Cyrillic one.
 
 ## MCP registry
 

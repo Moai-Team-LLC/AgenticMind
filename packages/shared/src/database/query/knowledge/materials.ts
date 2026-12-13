@@ -11,6 +11,7 @@ import type { Lifecycle } from "@agenticmind/shared/lib/knowledge/source-trust"
 
 import { mapDatabaseError } from "@agenticmind/shared/database/database-error"
 import { materials } from "@agenticmind/shared/database/schema"
+import { currentTenantId } from "@agenticmind/shared/database/schema/knowledge/_tenant"
 import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm"
 import { okAsync, ResultAsync } from "neverthrow"
 
@@ -263,12 +264,20 @@ export const materialDescriptors = (props: { tx: Transaction; materialIds: reado
         mapDatabaseError,
       )
 
+/** Materials stored under an idempotency key in the current tenant. The key is
+ * unique per tenant only, so the tenant is stated here too: row-level security
+ * does not apply to a superuser or the table owner (see currentTenantId). */
 export const findMaterialsByIdempotencyKey = (props: { tx: Transaction; key: string }) =>
   ResultAsync.fromPromise(
     props.tx
       .select()
       .from(materials)
-      .where(sql`${materials.metadata}->>'idempotencyKey' = ${props.key}`)
+      .where(
+        and(
+          eq(materials.tenantId, currentTenantId),
+          sql`${materials.metadata}->>'idempotencyKey' = ${props.key}`,
+        ),
+      )
       .orderBy(materials.createdAt, materials.id),
     mapDatabaseError,
   )

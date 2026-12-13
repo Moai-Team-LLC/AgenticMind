@@ -77,7 +77,8 @@ export type EvalObservation = {
   groundedness?: number
   /** Whether the engine declined to answer. */
   abstained?: boolean
-  /** Derived trust verdict (supported | partial | unsupported | conflicted | needs_review). */
+  /** Derived trust verdict (supported | partial | unsupported | conflicted | needs_review |
+   * unverified). */
   status?: string
   /** Count of contested facts the answer surfaced (sources disagree). */
   contestedCount?: number

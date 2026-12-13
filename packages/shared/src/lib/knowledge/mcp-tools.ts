@@ -81,6 +81,7 @@ import { resolveJudgeModel } from "@agenticmind/shared/lib/knowledge/judge-model
 import { embedKnowledgeText } from "@agenticmind/shared/lib/knowledge/llm"
 import { hasScope } from "@agenticmind/shared/lib/knowledge/mcp-scopes"
 import { createGraphContextProvider } from "@agenticmind/shared/lib/knowledge/qaplan"
+import { inferQuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
 import {
   forgetSourceFields,
   ingestDescriptorFields,
@@ -257,6 +258,29 @@ const searchMerged = async (
 }
 
 /**
+ * searchMerged, plus — when the query names a period in its own words ("траты
+ * 13–15 ноября"; question-period.ts) and the caller set none — the hits dated
+ * inside that period, retrieved on their own and put first, so better-ranked
+ * hits from other dates cannot crowd them out. A preference, not a filter: the
+ * other hits follow.
+ */
+export const searchWithPeriod = async (
+  search: (scope: RetrievalScope) => Promise<KnowledgeHit[]>,
+  scope: RetrievalScope,
+  q: string,
+  now: Date = new Date(),
+): Promise<KnowledgeHit[]> => {
+  const ranked = await search(scope)
+  const named = scope.period === undefined ? inferQuestionPeriod(q, now) : null
+  if (named === null) {
+    return ranked
+  }
+  const inPeriod = await search({ ...scope, period: named })
+  const first = new Set(inPeriod.map((h) => h.chunkId))
+  return [...inPeriod, ...ranked.filter((h) => !first.has(h.chunkId))]
+}
+
+/**
  * Kl_search — vector retrieval over the chunks index. Accepts a batch of
  * sub-queries (`queries`) fanned out in one round-trip, and an optional
  * `tokenBudget` to return the best ~N tokens of context instead of a fixed count.
@@ -277,7 +301,12 @@ export const klSearch = async (
   }
   const limit = args.limit !== undefined && args.limit > 0 && args.limit <= 50 ? args.limit : 10
 
-  const ranked = await searchMerged(deps, queries, limit, scopeOf(args))
+  const scope = scopeOf(args)
+  const ranked = await searchWithPeriod(
+    async (s) => searchMerged(deps, queries, limit, s),
+    scope,
+    args.q,
+  )
   const selected =
     args.tokenBudget !== undefined
       ? packByTokenBudget(ranked, args.tokenBudget, (h) => approxTokens(h.body))
@@ -1296,7 +1325,7 @@ export const hitlGet = async (
  * a newly-required field). The contract snapshot test (mcp-contract.test.ts)
  * guards against silent drift. See CONTRACT.md for the policy.
  */
-export const MCP_CONTRACT_VERSION = "1.12.0"
+export const MCP_CONTRACT_VERSION = "1.13.0"
 
 /** Tool metadata (name + description + input schema) for MCP registration. */
 export const KNOWLEDGE_MCP_TOOLS = [
@@ -1350,7 +1379,7 @@ export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_ingest",
     description:
-      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status. Without `source`, `occurredAt` (when the event happened) and `knowledgeType` (canonical | evidence | inference) let `period` and `mode` apply to the content.",
+      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status. Without `source`, `occurredAt` (when the event happened) and `knowledgeType` (canonical | evidence | inference) let `period` and `mode` apply to the content; repeating an `idempotencyKey` with `occurredAt` dates a material stored without a date (never rewrites one, re-indexes nothing) and reports `occurredAtFilled`.",
     inputSchema: klIngestInput,
   },
   {

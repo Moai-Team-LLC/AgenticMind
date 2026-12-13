@@ -20,6 +20,7 @@ import {
   embeddingsProvider,
 } from "@agenticmind/shared/lib/ai/embeddings"
 import { providerFamily } from "@agenticmind/shared/lib/knowledge/judge-model"
+import { isModelUnavailableError } from "@agenticmind/shared/lib/knowledge/model-unavailable"
 import { addLlmUsage } from "@agenticmind/shared/lib/observability/llm-usage"
 import { Attr, recordChildSpan, SpanKind } from "@agenticmind/shared/lib/observability/trace"
 import { buildRetryOptions, withAbort } from "@agenticmind/shared/lib/retry"
@@ -53,6 +54,23 @@ const aiError = (message: string, originalError: unknown): KnowledgeAiError => {
 
 /** Output-token ceiling fallback when the env default is skipped (SKIP_VALIDATION). */
 const DEFAULT_MAX_OUTPUT_TOKENS = 4096
+
+/** The shared retry policy, minus retries on a model the endpoint does not serve
+ * (model-unavailable.ts): that answer does not change, so it fails at once. */
+const chatRetryOptions = (purpose: string) => {
+  const base = buildRetryOptions(purpose)
+  return {
+    ...base,
+    onFailedAttempt: (context: { error: unknown; attemptNumber: number; retriesLeft: number }) => {
+      if (isModelUnavailableError(context.error)) {
+        console.warn(`${purpose}: the endpoint does not serve this model, not retrying`)
+        return
+      }
+      base.onFailedAttempt(context)
+    },
+    shouldRetry: ({ error }: { error: unknown }): boolean => !isModelUnavailableError(error),
+  }
+}
 
 /**
  * Emits a child LLM span carrying per-call token usage (Cost/FinOps, Layer 9),
@@ -129,7 +147,7 @@ export const completeKnowledge = (props: {
       })
       recordLlmUsage("llm.complete", props.model ?? KNOWLEDGE_CHAT_MODEL, usage, start)
       return text
-    }, buildRetryOptions(purpose)),
+    }, chatRetryOptions(purpose)),
     (error) => aiError(`Failed to complete for ${purpose}`, error),
   )
 }
@@ -217,7 +235,7 @@ export const completeKnowledgeJson = <T>(props: {
         recordLlmUsage("llm.complete.json", model, usage, start)
         return parseJsonObjectLoose(text)
       },
-      withAbort(buildRetryOptions(purpose), props.abortSignal),
+      withAbort(chatRetryOptions(purpose), props.abortSignal),
     ),
     (error) => aiError(`Failed to complete json for ${purpose}`, error),
   ).andThen((output) => parseZodSchema(props.schema, output))

@@ -45,6 +45,32 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **MCP contract 1.13.0: the answer status `unverified`.** An answer whose
+  every claim is cited, but whose configured Tier-B faithfulness judge gave no
+  verdict (the call failed, timed out, returned an unreadable reply or judged no
+  claim), is `unverified` instead of `supported`, and is never cached. The judge
+  and the contested-sources check run together under one limit: 8 s at most, and
+  never past the request deadline (20 s after the ask starts, minus 1.5 s kept
+  for the response), so a hung judge still answers before a client that allows
+  25 s for `kl_ask_global` gives up. The contract now states that only
+  `supported` means checked: a client must show any other status, an unknown one
+  included, as not verified. README, docs/knobs.md and docs/OPERATIONS.md list
+  `unverified`, and a test keeps every status list in step with the code.
+  Without `KNOWLEDGE_FAITHFULNESS_TIER_B` nothing changes. A policy that requires
+  semantic verification keeps marking these answers `needs_review` as before.
+- **A period named in the question is read.** `kl_search` and `kl_ask_global`
+  read a date, a day range, a month or today / yesterday / this or last week or
+  month from the words of the query (Russian, Ukrainian, English: "траты 13–15
+  ноября", "калорії 10 серпня", "в ноябре", "вчера", "November 13"). When the
+  call passes no `period`, the material dated inside it (`occurredAt`, else the
+  capture date) is retrieved on its own and put first; the rest follows. Answers
+  carry `inferredPeriod`, and such a question skips the answer cache. Until now
+  the event date mind-sync stores reached the prompt (`{occurred …}`) but never
+  retrieval: Brand OS passes no `period`.
+- **`kl_ingest` reports `occurredAtFilled`.** A repeated `idempotencyKey` with
+  `occurredAt` already dated a material stored without a date; the result now
+  says whether this call stored the date (`true`) or the material had one and
+  kept it (`false`). Such a repeat adds no passage, embedding, card or job.
 - `kl_ingest`: optional `idempotencyKey` and `cards`; results carry `existed`
   and `cardCount`. New read tool `kl_material_by_key`. MCP contract `1.11.0`.
 - `apps/server/scripts/mint-token.ts` (`--tenant` and `--out` required; the
@@ -220,6 +246,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`kl_ask_global` answers in the language of the question.** The synthesis
+  prompt no longer says "Answer in clear English". The question's words decide:
+  one Cyrillic word of two or more letters makes it a Cyrillic question however
+  many product names it carries ("Что с Unlock?"); outside quoted text, ы/э/ё/ъ
+  or a Russian-only word (что, какой, кто …) gives an explicit "Answer in
+  Russian", і/ї/є/ґ, an in-word apostrophe or a Ukrainian-only word (що, хто,
+  який …) "Answer in Ukrainian", on every path — passages, fact cards, no sources
+  — and the fixed refusal texts follow it. Without such a sign no language is
+  forced. The answer cache keys on the script and the language together, so an
+  answer cached for a Latin question is never served to a Cyrillic one.
+- **A model the endpoint does not serve fails at once.** The chat helpers
+  (`completeKnowledge`, `completeKnowledgeJson`) no longer retry a 404 or a
+  "no provider serves this model" reply — one call instead of eleven, about a
+  minute, per answer; other errors keep their retries.
 - **Migrations bound their lock waits.** Every migration from 0018 on starts
   with `SET LOCAL lock_timeout = '5s'`: an upgrade that meets an open ingest on
   `materials` or a search on `chunks` fails with `55P03` and rolls back instead
@@ -238,6 +278,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The idempotency-key lookup filters by tenant itself.** It relied on
+  row-level security alone, which a superuser or the table owner bypasses: over
+  such a connection a repeated key could return, and date, another tenant's
+  material. `kl_ingest` and `kl_material_by_key` now look the key up in the
+  caller's tenant only.
 - PII scrubber: candidates are validated (Luhn for cards, phone shape) so
   dates, versions, amounts and ids are no longer redacted, and the scan is
   linear (a hostile 100k-character input took seconds).

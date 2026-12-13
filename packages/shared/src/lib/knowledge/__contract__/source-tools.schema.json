@@ -1097,6 +1097,9 @@
             "type": "null"
           }
         ]
+      },
+      "occurredAtFilled": {
+        "type": "boolean"
       }
     },
     "required": ["ingestionStatus", "jobId"],

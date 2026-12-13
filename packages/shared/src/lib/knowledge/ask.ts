@@ -11,6 +11,7 @@ import type { CardHit } from "@agenticmind/shared/database/query/knowledge/cards
 import type { KnowledgeHit } from "@agenticmind/shared/database/query/knowledge/chunks"
 import type { RetrievalScope } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import type { LlmModel } from "@agenticmind/shared/lib/ai/model"
+import type { AnswerLanguage } from "@agenticmind/shared/lib/knowledge/answer-language"
 import type { AnswerPolicy } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import type { HybridWeights } from "@agenticmind/shared/lib/knowledge/blend"
 import type {
@@ -18,6 +19,7 @@ import type {
   ContestedSourceInput,
 } from "@agenticmind/shared/lib/knowledge/contested-sources"
 import type { EntailmentClaim } from "@agenticmind/shared/lib/knowledge/faithfulness-entailment"
+import type { QuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
 import type { RecencyConfig } from "@agenticmind/shared/lib/knowledge/recency"
 import type {
   Answer,
@@ -40,10 +42,11 @@ import {
   hashQuestion,
 } from "@agenticmind/shared/lib/knowledge/answer-cache-keys"
 import {
-  evaluatePolicy,
-  policyReviewStatus,
-  POLICY_BLOCK_MESSAGE,
-} from "@agenticmind/shared/lib/knowledge/answer-policy"
+  answerLanguageKey,
+  detectAnswerLanguage,
+  fixedAnswer,
+} from "@agenticmind/shared/lib/knowledge/answer-language"
+import { evaluatePolicy, policyReviewStatus } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import {
   deriveAnswerStatus,
   restsOnlyOnStaleSources,
@@ -71,6 +74,7 @@ import {
   buildEntailmentUser,
   ENTAILMENT_SYSTEM,
   entailmentResponseSchema,
+  judgedClaimCount,
 } from "@agenticmind/shared/lib/knowledge/faithfulness-entailment"
 import { detectOutputLeak, redactPii } from "@agenticmind/shared/lib/knowledge/guard"
 import {
@@ -86,6 +90,7 @@ import {
   CARD_WEIGHT_BOOST,
   RETRIEVAL_MIN_CONFIDENCE,
 } from "@agenticmind/shared/lib/knowledge/ontology"
+import { inferQuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
 import { boost, defaultRecencyConfig } from "@agenticmind/shared/lib/knowledge/recency"
 import { rerankPairs } from "@agenticmind/shared/lib/knowledge/rerank"
 import { annotateOrigins } from "@agenticmind/shared/lib/knowledge/source-refs"
@@ -154,6 +159,66 @@ export type AskProps = {
   /** Redact PII from the answer + citation snippets. Default on (only `false`
    * disables) — leaking PII is a defect, not a feature. */
   piiRedaction?: boolean
+  /** Cap on the judge phase (Tier-B entailment and the contested-sources check,
+   * which run together): past it the answer is `unverified` (default
+   * TIER_B_JUDGE_TIMEOUT_MS). The request deadline can shorten it further. */
+  judgeTimeoutMs?: number
+  /** When the answer must be back, in epoch ms (default: ASK_BUDGET_MS after the
+   * ask starts). The judges get what is left of it, minus JUDGE_DEADLINE_MARGIN_MS,
+   * so a hung judge yields an `unverified` answer in time rather than a client
+   * timeout. */
+  deadline?: number
+  /** Overrides for tests: the model edge (embed, synthesis, JSON judges). */
+  embed?: typeof embedKnowledgeText
+  complete?: typeof completeKnowledge
+  completeJson?: typeof completeKnowledgeJson
+}
+
+/** Cap on the judge phase, retries included: the Tier-B entailment call and the
+ * contested-sources check share one abort signal. Past it both are aborted and
+ * the answer is `unverified` instead of waiting on a hung endpoint. */
+export const TIER_B_JUDGE_TIMEOUT_MS = 8000
+
+/** Default time from the start of an ask to its deadline. Synthesis takes 3–13 s
+ * in production, so the judges keep most of their cap; a client that allows
+ * 25 s for kl_ask_global (Brand OS) gets the answer — `unverified` at worst —
+ * before it gives up. */
+export const ASK_BUDGET_MS = 20_000
+
+/** Kept free after the judges for the answer policy, the cache write, the
+ * telemetry row and the MCP response. */
+export const JUDGE_DEADLINE_MARGIN_MS = 1500
+
+/** How long the judges may take when they start at `now`: the cap, or what is
+ * left before the deadline minus the margin, whichever is shorter (never < 0). */
+export const judgeBudgetMs = (
+  deadline: number,
+  now: number,
+  cap: number = TIER_B_JUDGE_TIMEOUT_MS,
+): number => Math.max(0, Math.min(cap, deadline - now - JUDGE_DEADLINE_MARGIN_MS))
+
+/** The model edge of one ask: the real helpers unless a test overrides them. */
+const modelEdge = (props: AskProps) => {
+  return {
+    embed: props.embed ?? embedKnowledgeText,
+    complete: props.complete ?? completeKnowledge,
+    completeJson: props.completeJson ?? completeKnowledgeJson,
+  }
+}
+
+/**
+ * The answer cache, minus a hit stored for a question in another script or answer
+ * language: its cosine stage matches a question across languages (the embeddings
+ * are multilingual), and that answer is not in this question's language. Keyed on
+ * the script too, so a Latin question's answer never reaches a Cyrillic question
+ * whose language stayed undetected (answerLanguageKey).
+ */
+const lookupAnswerInLanguage = async (input: Parameters<typeof lookupAnswer>[0]) => {
+  const key = answerLanguageKey(input.question)
+  const cached = await lookupAnswer(input)
+  return cached.map((hit) =>
+    hit !== null && answerLanguageKey(hit.questionText) === key ? hit : null,
+  )
 }
 
 type MatMeta = { title: string; updatedAt: Date | null; lifecycle: string; trustTier: number }
@@ -320,6 +385,127 @@ const resolveGraphContext = async (
   }
 }
 
+/**
+ * The period the question names in its own words ("траты 13–15 ноября", "в
+ * ноябре", "вчера"; question-period.ts), unless the caller set one in the scope.
+ */
+const periodOf = (props: AskProps, question: string, startedAt: number): QuestionPeriod | null =>
+  props.scope?.period?.from !== undefined || props.scope?.period?.to !== undefined
+    ? null
+    : inferQuestionPeriod(question, new Date(startedAt))
+
+/** Hybrid retrieval over passages under `scope`: vector + BM25, fused. */
+const retrievePassages = async (
+  props: AskProps,
+  query: { question: string; variants: string[]; embedding: number[]; pool: number },
+  scope: RetrievalScope | undefined,
+): Promise<KnowledgeHit[]> => {
+  const vectorHits = await searchChunks({
+    tx: props.tx,
+    queryEmbedding: query.embedding,
+    limit: query.pool,
+    scope,
+  })
+  if (vectorHits.isErr()) {
+    throw askError(`search: ${vectorHits.error.message}`)
+  }
+  const bm25 = await searchChunksBm25({
+    tx: props.tx,
+    query: query.question,
+    variants: query.variants,
+    limit: query.pool,
+    scope,
+  })
+  const bm25Hits = bm25.isOk() ? bm25.value : []
+  const fused = blendHybrid(
+    vectorHits.value,
+    bm25Hits,
+    props.hybridWeights ?? defaultHybridWeights(),
+  )
+  return fused.map((f) => {
+    return { ...f.hit, score: f.fusedScore }
+  })
+}
+
+/** Items of both lists once each (by key), the better-scored copy kept. */
+const unionBy = <T extends { score: number }>(a: T[], b: T[], key: (x: T) => string): T[] => {
+  const byKey = new Map<string, T>()
+  for (const x of [...a, ...b]) {
+    const seen = byKey.get(key(x))
+    if (seen === undefined || x.score > seen.score) {
+      byKey.set(key(x), x)
+    }
+  }
+  return [...byKey.values()]
+}
+
+/**
+ * Passages (and, with cards on, cards) retrieved under `period` on their own, so
+ * sources dated inside the period the question names reach the prompt even when
+ * better-ranked sources from other dates would fill it. Empty without a period.
+ */
+const retrieveInPeriod = async (
+  props: AskProps,
+  query: { question: string; variants: string[]; embedding: number[]; pool: number },
+  period: QuestionPeriod | null,
+  matCache: Map<string, MatMeta>,
+): Promise<{ hits: KnowledgeHit[]; cards: Source[] }> => {
+  if (period === null) {
+    return { hits: [], cards: [] }
+  }
+  const scope: RetrievalScope = { ...props.scope, period }
+  const hits = await retrievePassages(props, query, scope)
+  const cards =
+    props.cardsEnabled === true
+      ? await fetchCardSources({ ...props, scope }, query.embedding, query.variants, matCache)
+      : []
+  return { hits, cards }
+}
+
+/**
+ * Narrows the pool to the top-K the synthesiser sees, by cross-encoder relevance
+ * (fused order when the reranker fails). Sources of `preferred` materials — dated
+ * inside the period the question names — come first, in rank order.
+ */
+const rankSources = async (
+  props: AskProps,
+  question: string,
+  pool: Source[],
+  topK: number,
+  preferred: ReadonlySet<string>,
+): Promise<{ sources: Source[]; used: boolean; latencyMs?: number }> => {
+  let ranked = pool
+  let used = false
+  let latencyMs: number | undefined
+  if (pool.length > topK) {
+    const started = Date.now()
+    const pairs = pool.map((s) => {
+      return { body: s.body, item: s }
+    })
+    // With a period, rank them all: the in-period ones are kept from anywhere.
+    const topN = preferred.size > 0 ? pairs.length : (props.rerankTopN ?? topK)
+    const r = await rerankPairs({ query: question, pairs, topN }).match(
+      (out) => {
+        return { items: out.map((p) => p.item), used: true }
+      },
+      () => {
+        return { items: pairs.map((p) => p.item), used: false }
+      },
+    )
+    ranked = r.items
+    used = r.used
+    latencyMs = Date.now() - started
+  }
+  const ordered =
+    preferred.size === 0
+      ? ranked
+      : [
+          ...ranked.filter((s) => preferred.has(s.materialId)),
+          ...ranked.filter((s) => !preferred.has(s.materialId)),
+        ]
+  return { sources: ordered.slice(0, topK), used, latencyMs }
+}
+
 const runAsk = async (props: AskProps): Promise<Answer> => {
   const question = props.question.trim()
   if (question === "") {
@@ -333,9 +519,16 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   }
 
   let ts = Date.now()
+  // The answer's language comes from the question's words (answer-language.ts).
+  const language = detectAnswerLanguage(question)
+  // A period named in the question (soft: preferred sources, not a filter). The
+  // cache is skipped then: its cosine match does not tell 13 from 14 November.
+  const period = periodOf(props, question, t0)
+  const cacheOn = props.cacheEnabled === true && period === null
   const variants = queryVariants(question)
   const embedQuery = variants.length > 0 ? variants.join(" ") : question
-  const embedded = await embedKnowledgeText(embedQuery)
+  const edge = modelEdge(props)
+  const embedded = await edge.embed(embedQuery)
   if (embedded.isErr()) {
     throw askError(`embed: ${embedded.error.message}`)
   }
@@ -344,8 +537,12 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
 
   // Tier-1: answer-cache lookup (best-effort early return).
   ts = Date.now()
-  if (props.cacheEnabled === true) {
-    const cached = await lookupAnswer({ tx: props.tx, question, queryEmbedding: queryVec })
+  if (cacheOn) {
+    const cached = await lookupAnswerInLanguage({
+      tx: props.tx,
+      question,
+      queryEmbedding: queryVec,
+    })
     if (cached.isOk() && cached.value !== null) {
       mark("cache_hit", ts)
       // Cached answers always carry >=1 citation (the store gate); recompute the
@@ -393,7 +590,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
         weaklyAttributedClaims: cachedWeakAttribution,
         ungroundedQuotes: cachedUngroundedQuotes,
       }
-      return applyAnswerPolicy(cachedAnswer, props.answerPolicy)
+      return applyAnswerPolicy(cachedAnswer, props.answerPolicy, language)
     }
     if (cached.isErr()) {
       console.warn(`ask: cache lookup failed: ${cached.error.message}`)
@@ -405,33 +602,14 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   ts = Date.now()
   const retrieveStartMs = ts
   const pool = Math.max(topK, Math.min(topK * 3, 30))
-  const vectorHits = await searchChunks({
-    tx: props.tx,
-    queryEmbedding: queryVec,
-    limit: pool,
-    scope: props.scope,
-  })
-  if (vectorHits.isErr()) {
-    throw askError(`search: ${vectorHits.error.message}`)
-  }
-  const bm25 = await searchChunksBm25({
-    tx: props.tx,
-    query: question,
-    variants,
-    limit: pool,
-    scope: props.scope,
-  })
-  const bm25Hits = bm25.isOk() ? bm25.value : []
-  const fused = blendHybrid(
-    vectorHits.value,
-    bm25Hits,
-    props.hybridWeights ?? defaultHybridWeights(),
-  )
-  const hits = fused.map((f) => {
-    return { ...f.hit, score: f.fusedScore }
-  })
-
+  const query = { question, variants, embedding: queryVec, pool }
   const matCache = new Map<string, MatMeta>()
+  const inPeriod = await retrieveInPeriod(props, query, period, matCache)
+  const hits = unionBy(
+    await retrievePassages(props, query, props.scope),
+    inPeriod.hits,
+    (h) => h.chunkId,
+  )
   let sources = await decorate(
     props.tx,
     hits,
@@ -441,7 +619,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
 
   // Tier-1: prepend knowledge cards ahead of raw chunks.
   if (props.cardsEnabled === true) {
-    const cardSources = await fetchCardSources(props, queryVec, variants, matCache)
+    const cardSources = unionBy(
+      await fetchCardSources(props, queryVec, variants, matCache),
+      inPeriod.cards,
+      (c) => c.chunkId,
+    )
     if (cardSources.length > 0) {
       sources = [...cardSources, ...sources]
     }
@@ -451,24 +633,16 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Reranker: narrow the retrieval pool to the top-K the synthesiser sees,
   // Ordered by cross-encoder relevance. Falls back to fused order on failure.
   ts = Date.now()
-  let rerankUsed = false
-  let rerankLatencyMs: number | undefined
-  if (sources.length > topK) {
-    const pairs = sources.map((s) => {
-      return { body: s.body, item: s }
-    })
-    const r = await rerankPairs({ query: question, pairs, topN: props.rerankTopN ?? topK }).match(
-      (ranked) => {
-        return { items: ranked.map((p) => p.item), used: true }
-      },
-      () => {
-        return { items: pairs.map((p) => p.item), used: false }
-      },
-    )
-    sources = r.items.slice(0, topK)
-    rerankUsed = r.used
-    rerankLatencyMs = Date.now() - ts
-  }
+  const ranked = await rankSources(
+    props,
+    question,
+    sources,
+    topK,
+    new Set([...inPeriod.hits, ...inPeriod.cards].map((x) => x.materialId)),
+  )
+  sources = ranked.sources
+  const rerankUsed = ranked.used
+  const rerankLatencyMs = ranked.latencyMs
   for (const [i, s] of sources.entries()) {
     s.number = i + 1
   }
@@ -491,11 +665,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Adaptive model routing: simple fact-lookups go to the cheap/fast model,
   // Multi-part / comparative / long questions to the flagship. Caller override wins.
   const model = props.chatModel ?? modelForComplexity(classifyComplexity(question))
-  const system = buildSystemPromptWithContext(props.memberContext ?? null)
+  const system = buildSystemPromptWithContext(props.memberContext ?? null, language)
   ts = Date.now()
-  const completion = await completeKnowledge({
+  const completion = await edge.complete({
     system,
-    user: buildPromptWithGraphContext(question, sources, graphContext),
+    user: buildPromptWithGraphContext(question, sources, graphContext, language, period),
     model,
     purpose: "knowledge ask",
   })
@@ -515,7 +689,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   const leak = detectOutputLeak(answerText, system)
   if (leak.leaked) {
     console.warn(`ask: output leak blocked (${leak.reason})`)
-    answerText = "I couldn't produce a safe answer for that."
+    answerText = fixedAnswer("unsafe", language)
   }
   let citations = leak.leaked ? [] : parseCitations(answerText, sources)
   // Output PII redaction (default on): the answer + citation snippets must never
@@ -530,18 +704,20 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Tier-A faithfulness: structural groundedness + abstention, computed from the
   // already-parsed citations (no extra LLM call, no added latency).
   const faith = scoreFaithfulness(answerText, citations, sources.length)
-  // Tier-B (flag-gated, best-effort): semantic entailment of each cited claim
-  // against its own snippet. Returns {} when off / nothing to check / judge fails,
-  // so it spreads cleanly and never fails the answer.
+  // Tier-B (flag-gated): semantic entailment of each cited claim against its own
+  // snippet. Never fails the answer; a judge that is on but gives no verdict
+  // makes a would-be `supported` answer `unverified` (and so never cached).
   // Decorrelate the verify judges from the generator (doctrine §1a): when a
   // CHAT_JUDGE_MODEL of a different family is configured, the judges run on it instead
   // of the answer model, so a same-family second pass does not co-sign its blind spots.
   const judgeModel = resolveJudgeModel(model, aiSettings.CHAT_JUDGE_MODEL)
   warnIfJudgeCorrelated(props, model, judgeModel, aiSettings.CHAT_JUDGE_MODEL)
-  const tierBFields = await tierBFaithfulness(props, answerText, citations, judgeModel)
-  // Contested-sources (flag-gated, best-effort): surface facts the retrieved
-  // sources disagree on instead of silently trusting the recency-preferred one.
-  const contestedFields = await contestedSourcesCheck(props, sources, judgeModel)
+  const { tierB, contestedFields } = await runJudges(
+    props,
+    { startedAt: t0, answerText, citations, sources, model: judgeModel },
+    mark,
+  )
+  const tierBFields = tierB.fields
   const staleSourcesOnly = restsOnlyOnStaleSources(citations)
   // Deterministic numeric verbatim check (Tier-A): figures asserted but absent
   // from every cited snippet — a fabricated number escalates to needs_review.
@@ -567,13 +743,14 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
     ungroundedFigures: ungroundedFigs,
     weaklyAttributedClaims: weakAttribution,
     ungroundedQuotes: ungroundedQuotesList,
+    semanticVerificationFailed: tierB.failed,
   })
 
   // Tier-1 cache store — gated on quality. Done AFTER faithfulness/status so a
   // hallucinated or weakly-grounded answer is never cached and then served back
   // confidently + consistently (cache amplifies whatever it stores). Only a fully
   // `supported` answer (grounded, no conflict/contradiction/staleness) is cached.
-  if (props.cacheEnabled === true && citations.length > 0 && status === "supported") {
+  if (cacheOn && citations.length > 0 && status === "supported") {
     const updatedByMat = new Map<string, Date | null>()
     for (const s of sources) {
       updatedByMat.set(s.materialId, s.updatedAt)
@@ -623,8 +800,9 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
     ungroundedFigures: ungroundedFigs,
     weaklyAttributedClaims: weakAttribution,
     ungroundedQuotes: ungroundedQuotesList,
+    ...(period === null ? {} : { inferredPeriod: period }),
   }
-  return applyAnswerPolicy(answer, props.answerPolicy)
+  return applyAnswerPolicy(answer, props.answerPolicy, language)
 }
 
 /**
@@ -633,7 +811,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
  * status downgraded to unsupported, abstained set); "review"/"allow" → text is
  * unchanged and the decision is attached for the trace.
  */
-const applyAnswerPolicy = (answer: Answer, policy: AnswerPolicy | undefined): Answer => {
+const applyAnswerPolicy = (
+  answer: Answer,
+  policy: AnswerPolicy | undefined,
+  language: AnswerLanguage | null,
+): Answer => {
   if (policy === undefined) {
     return answer
   }
@@ -645,7 +827,7 @@ const applyAnswerPolicy = (answer: Answer, policy: AnswerPolicy | undefined): An
   if (decision.action === "block") {
     return {
       ...answer,
-      answer: POLICY_BLOCK_MESSAGE,
+      answer: fixedAnswer("policy_block", language),
       citations: [],
       abstained: true,
       status: "unsupported",
@@ -694,8 +876,13 @@ const contestedSourcesCheck = async (
   props: AskProps,
   sources: readonly Source[],
   model: LlmModel,
+  abortSignal: AbortSignal,
 ): Promise<{ contested?: ContestedFact[] }> => {
   if (props.contestedSources !== true || sources.length < 2) {
+    return {}
+  }
+  if (abortSignal.aborted) {
+    console.warn("ask: contested-sources check skipped, no time left before the deadline")
     return {}
   }
   const inputs: ContestedSourceInput[] = sources.map((s) => {
@@ -707,12 +894,13 @@ const contestedSourcesCheck = async (
       ...(s.lifecycle !== undefined ? { lifecycle: s.lifecycle } : {}),
     }
   })
-  const res = await completeKnowledgeJson({
+  const res = await modelEdge(props).completeJson({
     system: CONTESTED_SYSTEM,
     user: buildContestedUser(inputs),
     schema: contestedResponseSchema,
     model,
     purpose: "contested sources",
+    abortSignal,
   })
   if (res.isErr()) {
     console.warn(`ask: contested-sources check failed: ${res.error.message}`)
@@ -723,20 +911,67 @@ const contestedSourcesCheck = async (
 }
 
 /**
+ * The Tier-B entailment judge and the contested-sources check, run together under
+ * one signal bounded by the request deadline (judgeBudgetMs): a hung judge costs
+ * the cap at most, never the client's whole budget. With no time left the signal
+ * is already aborted, so neither judge is started.
+ */
+const runJudges = async (
+  props: AskProps,
+  answer: {
+    startedAt: number
+    answerText: string
+    citations: readonly Citation[]
+    sources: readonly Source[]
+    model: LlmModel
+  },
+  mark: (phase: string, since: number) => void,
+): Promise<{ tierB: TierBResult; contestedFields: { contested?: ContestedFact[] } }> => {
+  const since = Date.now()
+  const budget = judgeBudgetMs(
+    props.deadline ?? answer.startedAt + ASK_BUDGET_MS,
+    since,
+    props.judgeTimeoutMs ?? TIER_B_JUDGE_TIMEOUT_MS,
+  )
+  const signal = budget > 0 ? AbortSignal.timeout(budget) : AbortSignal.abort()
+  const [tierB, contestedFields] = await Promise.all([
+    tierBFaithfulness(props, answer.answerText, answer.citations, answer.model, signal),
+    // Contested-sources (flag-gated, best-effort): surface facts the retrieved
+    // sources disagree on instead of silently trusting the recency-preferred one.
+    contestedSourcesCheck(props, answer.sources, answer.model, signal),
+  ])
+  if (props.faithfulnessTierB === true || props.contestedSources === true) {
+    mark("judge", since)
+  }
+  return { tierB, contestedFields }
+}
+
+type TierBResult = {
+  fields: { semanticGroundedness?: number; contradictedClaims?: string[] }
+  /** The judge was on and had claims to judge, but gave no verdict. */
+  failed: boolean
+}
+
+const TIER_B_SKIPPED: TierBResult = { fields: {}, failed: false }
+
+/**
  * Tier-B entailment judge: pairs each citation-bearing claim with its cited
- * snippet text and asks the chat model, in one batched call, whether each claim
- * is entailed by its own snippet. Best-effort — returns `{}` when the flag is
- * off, there are no cited claims, or the judge call fails, so the answer path
- * never breaks on it and the result spreads straight into the Answer.
+ * snippet text and asks the judge model, in one batched call, whether each claim
+ * is entailed by its own snippet. Never fails the answer. Skipped (no fields, not
+ * failed) when the flag is off or there are no cited claims — the status is then
+ * exactly what Tier-A gives. With the flag on, a call that errors, times out,
+ * returns an unparsable reply or judges no claim is `failed`: nothing was
+ * verified, and the status says so instead of reading as checked.
  */
 const tierBFaithfulness = async (
   props: AskProps,
   answerText: string,
   citations: readonly Citation[],
   model: LlmModel,
-): Promise<{ semanticGroundedness?: number; contradictedClaims?: string[] }> => {
+  abortSignal: AbortSignal,
+): Promise<TierBResult> => {
   if (props.faithfulnessTierB !== true) {
-    return {}
+    return TIER_B_SKIPPED
   }
   const snippetByNumber = new Map(citations.map((c) => [c.number, c.snippet]))
   const claims: EntailmentClaim[] = supportedClaims(answerText, citations).map((c) => {
@@ -748,20 +983,29 @@ const tierBFaithfulness = async (
     }
   })
   if (claims.length === 0) {
-    return {}
+    return TIER_B_SKIPPED
   }
-  const res = await completeKnowledgeJson({
+  if (abortSignal.aborted) {
+    console.warn("ask: tier-b entailment skipped, no time left before the deadline: unverified")
+    return { fields: {}, failed: true }
+  }
+  const res = await modelEdge(props).completeJson({
     system: ENTAILMENT_SYSTEM,
     user: buildEntailmentUser(claims),
     schema: entailmentResponseSchema,
     model,
     purpose: "faithfulness entailment",
+    abortSignal,
   })
   if (res.isErr()) {
-    console.warn(`ask: tier-b entailment failed: ${res.error.message}`)
-    return {}
+    console.warn(`ask: tier-b entailment failed, answer unverified: ${res.error.message}`)
+    return { fields: {}, failed: true }
   }
-  return aggregateEntailment(claims, res.value.verdicts)
+  if (judgedClaimCount(claims, res.value.verdicts) === 0) {
+    console.warn("ask: tier-b entailment judged no claim, answer unverified")
+    return { fields: {}, failed: true }
+  }
+  return { fields: aggregateEntailment(claims, res.value.verdicts), failed: false }
 }
 
 /** `runAsk` wrapped in an OpenInference CHAIN span (a no-op until an exporter is

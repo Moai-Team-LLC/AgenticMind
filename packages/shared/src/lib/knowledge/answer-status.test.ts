@@ -93,3 +93,28 @@ describe("deriveAnswerStatus — stale sources", () => {
     expect(deriveAnswerStatus({ contested: [{}], staleSourcesOnly: true })).toBe("conflicted")
   })
 })
+
+describe("deriveAnswerStatus — the configured judge gave no verdict", () => {
+  it("a fully cited answer is unverified, not supported", () => {
+    expect(deriveAnswerStatus({ groundedness: 1, semanticVerificationFailed: true })).toBe(
+      "unverified",
+    )
+  })
+
+  it("control: without the signal (judge off) the same answer is supported, as before", () => {
+    expect(deriveAnswerStatus({ groundedness: 1 })).toBe("supported")
+    expect(deriveAnswerStatus({ groundedness: 1, semanticVerificationFailed: false })).toBe(
+      "supported",
+    )
+  })
+
+  it("stronger verdicts keep their place", () => {
+    const failed = { semanticVerificationFailed: true }
+    expect(deriveAnswerStatus({ ...failed, abstained: true })).toBe("unsupported")
+    expect(deriveAnswerStatus({ ...failed, groundedness: 1, contested: [{}] })).toBe("conflicted")
+    expect(deriveAnswerStatus({ ...failed, groundedness: 1, ungroundedFigures: ["47"] })).toBe(
+      "needs_review",
+    )
+    expect(deriveAnswerStatus({ ...failed, groundedness: 0.6 })).toBe("partial")
+  })
+})

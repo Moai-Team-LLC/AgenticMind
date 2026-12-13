@@ -63,6 +63,32 @@ export const buildEntailmentUser = (claims: readonly EntailmentClaim[]): string 
     })
     .join("\n\n")
 
+/** The first verdict per claim index — the one every reader of a reply counts. */
+const firstVerdicts = (
+  verdicts: readonly { index: number; verdict: EntailmentVerdict }[],
+): Map<number, EntailmentVerdict> => {
+  const byIndex = new Map<number, EntailmentVerdict>()
+  for (const v of verdicts) {
+    if (!byIndex.has(v.index)) {
+      byIndex.set(v.index, v.verdict)
+    }
+  }
+  return byIndex
+}
+
+/**
+ * How many of the claims the judge actually decided (entailed or not_entailed),
+ * counted as aggregateEntailment counts them. 0 means the reply judged nothing:
+ * its `semanticGroundedness` of 1 is a default, not a verdict.
+ */
+export const judgedClaimCount = (
+  claims: readonly EntailmentClaim[],
+  verdicts: readonly { index: number; verdict: EntailmentVerdict }[],
+): number => {
+  const byIndex = firstVerdicts(verdicts)
+  return claims.filter((_c, i) => (byIndex.get(i) ?? "unknown") !== "unknown").length
+}
+
 /**
  * Aggregates per-claim verdicts into Tier-B signals. `semanticGroundedness` =
  * entailed / judged (unknown excluded from the denominator; 1.0 when nothing was
@@ -73,12 +99,7 @@ export const aggregateEntailment = (
   claims: readonly EntailmentClaim[],
   verdicts: readonly { index: number; verdict: EntailmentVerdict }[],
 ): FaithfulnessTierB => {
-  const byIndex = new Map<number, EntailmentVerdict>()
-  for (const v of verdicts) {
-    if (!byIndex.has(v.index)) {
-      byIndex.set(v.index, v.verdict)
-    }
-  }
+  const byIndex = firstVerdicts(verdicts)
   let judged = 0
   let entailed = 0
   const contradictedClaims: string[] = []

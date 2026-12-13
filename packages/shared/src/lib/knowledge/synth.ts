@@ -5,9 +5,13 @@
  * pipeline (ask) and the answer cache live in sibling files.
  */
 
+import type { AnswerLanguage } from "@agenticmind/shared/lib/knowledge/answer-language"
 import type { PolicyDecision } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import type { AnswerStatus } from "@agenticmind/shared/lib/knowledge/answer-status"
 import type { ContestedFact } from "@agenticmind/shared/lib/knowledge/contested-sources"
+import type { QuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
+
+import { answerLanguageInstruction } from "@agenticmind/shared/lib/knowledge/answer-language"
 
 /** Chunks fed into the prompt as context. */
 export const DEFAULT_TOP_K = 8
@@ -117,7 +121,8 @@ export type Answer = {
    * date. Present only when the contested-sources check ran (flag-gated). */
   contested?: ContestedFact[]
   /** Single trust verdict derived from the faithfulness signals — the field an
-   * agent gates on: supported | partial | unsupported | conflicted | needs_review. */
+   * agent gates on: supported | partial | unsupported | conflicted | needs_review |
+   * unverified. */
   status?: AnswerStatus
   /** True when every cited source is non-active (deprecated/superseded/archived) —
    * the answer rests only on stale knowledge (also escalates `status` to needs_review). */
@@ -134,6 +139,9 @@ export type Answer = {
   /** Answer-policy decision (allow | review | block) + reasons, when a policy is
    * configured (KNOWLEDGE_ANSWER_POLICY). A blocked answer is replaced by a refusal. */
   policy?: PolicyDecision
+  /** The period the question named in its own words (UTC instants, inclusive),
+   * when the caller passed none: sources dated inside it were put first. */
+  inferredPeriod?: { from: string; to: string }
 }
 
 export const SYSTEM_PROMPT = `You are a knowledge-base assistant. Answer the user's
@@ -141,7 +149,8 @@ question using ONLY the numbered sources below. Cite the sources you used by
 appending [N] at the end of the relevant sentence (e.g. "Sales rose 12% [2].").
 
 Language:
-- Answer in clear English.
+- Answer in the language of the question, in clear plain wording, also when
+  the sources are in another language.
 - Keep proper nouns / company names / acronyms verbatim (e.g. "Y Combinator",
   "API", "MVP").
 
@@ -181,14 +190,20 @@ const isCallerContextEmpty = (c: CallerContext | null | undefined): boolean => {
   return (c.intent ?? "") === "" && (c.facts?.length ?? 0) === 0
 }
 
-/** SYSTEM_PROMPT + an optional caller-context block (in the system message). */
-export const buildSystemPromptWithContext = (c: CallerContext | null | undefined): string => {
+/** SYSTEM_PROMPT + the answer language when the question's script names one
+ * (answer-language.ts) + an optional caller-context block (in the system message). */
+export const buildSystemPromptWithContext = (
+  c: CallerContext | null | undefined,
+  language: AnswerLanguage | null = null,
+): string => {
+  const base =
+    language === null ? SYSTEM_PROMPT : `${SYSTEM_PROMPT}\n\n${answerLanguageInstruction(language)}`
   if (isCallerContextEmpty(c)) {
-    return SYSTEM_PROMPT
+    return base
   }
   const m = c as CallerContext
   const lines: string[] = [
-    SYSTEM_PROMPT,
+    base,
     "",
     "The caller has the following context. Tailor your phrasing and emphasis",
     "to it where relevant; never invent facts about the caller, and don't",
@@ -229,11 +244,27 @@ const truncate = (s: string, max: number): string => {
 export const ORIGIN_INSTRUCTION =
   "Some sources state their origin in braces after the title (repository, path, commit, environment, date, known limits). For a claim about how a system behaves, say which environment and commit it rests on; if no source names that environment, say the deployment is not confirmed. Respect stated limits (e.g. no timecodes, partial document) instead of guessing past them."
 
-/** Builds the user prompt: optional graph-context prelude + numbered sources + question. */
+/**
+ * Told to the model when the question names a period (question-period.ts): the
+ * sources dated inside it come first, and each dated source shows its event date
+ * as `{occurred YYYY-MM-DD}` after its title.
+ */
+export const periodInstruction = (period: QuestionPeriod): string => {
+  const from = period.from.slice(0, 10)
+  const to = period.to.slice(0, 10)
+  const when = from === to ? from : `${from} to ${to}`
+  return `The question asks about ${when} (UTC). A source's {occurred …} date is when its event happened: answer from the sources dated in that period, and say so if none is.`
+}
+
+/** Builds the user prompt: optional graph-context prelude + numbered sources +
+ * question, and the answer language (when detected) right before "Answer:" so it
+ * holds for every path: card or chunk sources, or none at all. */
 export const buildPromptWithGraphContext = (
   question: string,
   sources: Source[],
   graphContext: GraphContextRow[] = [],
+  language: AnswerLanguage | null = null,
+  period: QuestionPeriod | null = null,
 ): string => {
   const parts: string[] = []
   if (graphContext.length > 0) {
@@ -262,7 +293,14 @@ export const buildPromptWithGraphContext = (
       )
     }
   }
-  parts.push(`Question: ${question}`, "", "Answer:")
+  if (period !== null) {
+    parts.push(periodInstruction(period), "")
+  }
+  parts.push(`Question: ${question}`, "")
+  if (language !== null) {
+    parts.push(answerLanguageInstruction(language), "")
+  }
+  parts.push("Answer:")
   return parts.join("\n")
 }
 

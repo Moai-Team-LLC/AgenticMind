@@ -20,14 +20,23 @@ vi.mock("@agenticmind/shared/database/query/hitl/requests", () => {
   return { expireStaleHitlRequests: (...args: unknown[]) => mockExpire(...args) }
 })
 
+// bun test shares a module mock with every later file of the run, so the fake
+// span carries each method traced code calls (kl_ask_global adds phase events).
 vi.mock("@agenticmind/shared/lib/observability/trace", () => {
   return {
     SpanKind: { CHAIN: "chain" },
     withSpan: async (
       _name: string,
       _kind: unknown,
-      fn: (span: { setAttribute: (...args: unknown[]) => unknown }) => Promise<unknown>,
-    ): Promise<unknown> => fn({ setAttribute: (...args: unknown[]) => args.length }),
+      fn: (span: {
+        setAttribute: (...args: unknown[]) => unknown
+        addEvent: (...args: unknown[]) => unknown
+      }) => Promise<unknown>,
+    ): Promise<unknown> =>
+      fn({
+        setAttribute: (...args: unknown[]) => args.length,
+        addEvent: (...args: unknown[]) => args.length,
+      }),
   }
 })
 
