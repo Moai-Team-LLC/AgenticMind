@@ -167,6 +167,8 @@ export const extractGraph = (props: {
   /** Override the extraction model (else KNOWLEDGE_GRAPHRAG_EXTRACTOR_MODEL, else
    * the default chat model). Must be a nullish-schema-tolerant model. */
   model?: string
+  /** Guard flags the gateway returned for this document (see document-guard-flags). */
+  onGuardFlags?: (flags: string[]) => void
 }): ResultAsync<ExtractedGraph, GraphExtractError> => {
   const body = props.body.trim()
   const empty: ExtractedGraph = {
@@ -192,6 +194,8 @@ export const extractGraph = (props: {
         schema: rawGraphSchema,
         model,
         purpose: "knowledge graphrag extraction",
+        documentInput: true,
+        ...(props.onGuardFlags === undefined ? {} : { onGuardFlags: props.onGuardFlags }),
       })
       .map((raw) => {
         const graph = { ...parseExtraction(raw), materialId: props.materialId }
