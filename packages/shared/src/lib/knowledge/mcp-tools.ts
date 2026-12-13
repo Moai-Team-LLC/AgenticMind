@@ -1296,7 +1296,7 @@ export const hitlGet = async (
  * a newly-required field). The contract snapshot test (mcp-contract.test.ts)
  * guards against silent drift. See CONTRACT.md for the policy.
  */
-export const MCP_CONTRACT_VERSION = "1.12.0"
+export const MCP_CONTRACT_VERSION = "1.13.0"
 
 /** Tool metadata (name + description + input schema) for MCP registration. */
 export const KNOWLEDGE_MCP_TOOLS = [
@@ -1350,7 +1350,7 @@ export const KNOWLEDGE_MCP_TOOLS = [
   {
     name: "kl_ingest",
     description:
-      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status. Without `source`, `occurredAt` (when the event happened) and `knowledgeType` (canonical | evidence | inference) let `period` and `mode` apply to the content.",
+      "Add text to the knowledge base (chunked, embedded, distilled into fact cards, graph-extracted). Requires knowledge:write. Later kl_ask_global / kl_search retrieve and cite it. Pass `idempotencyKey` to make retries safe: a repeat returns the first material with existed=true. `cards: false` skips fact cards for this call. Returns cardCount and existed. Pass `source` (sourceType + externalId) instead to make it idempotent by content — the same content is a no-op, changed content a new revision — and `async: true` to return at once with a jobId for kl_get_ingestion_status. Without `source`, `occurredAt` (when the event happened) and `knowledgeType` (canonical | evidence | inference) let `period` and `mode` apply to the content; repeating an `idempotencyKey` with `occurredAt` dates a material stored without a date (never rewrites one, re-indexes nothing) and reports `occurredAtFilled`.",
     inputSchema: klIngestInput,
   },
   {

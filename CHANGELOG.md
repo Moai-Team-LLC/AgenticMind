@@ -45,6 +45,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **MCP contract 1.13.0: the answer status `unverified`.** An answer whose
+  every claim is cited, but whose configured Tier-B faithfulness judge gave no
+  verdict (the call failed, timed out after 30 s, returned an unreadable reply or
+  judged no claim), is `unverified` instead of `supported`, and is never cached.
+  Without `KNOWLEDGE_FAITHFULNESS_TIER_B` nothing changes. A policy that requires
+  semantic verification keeps marking these answers `needs_review` as before.
+- **`kl_ingest` reports `occurredAtFilled`.** A repeated `idempotencyKey` with
+  `occurredAt` already dated a material stored without a date; the result now
+  says whether this call stored the date (`true`) or the material had one and
+  kept it (`false`). Such a repeat adds no passage, embedding, card or job.
 - `kl_ingest`: optional `idempotencyKey` and `cards`; results carry `existed`
   and `cardCount`. New read tool `kl_material_by_key`. MCP contract `1.11.0`.
 - `apps/server/scripts/mint-token.ts` (`--tenant` and `--out` required; the
@@ -220,6 +230,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`kl_ask_global` answers in the language of the question.** The synthesis
+  prompt no longer says "Answer in clear English": a Cyrillic question gets an
+  explicit "Answer in Russian" (or Ukrainian, when it uses і, ї, є or ґ) on every
+  path — passages, fact cards, no sources — and the fixed refusal texts follow
+  it. A cached answer is not served across Russian, Ukrainian and other languages.
+- **A model the endpoint does not serve fails at once.** The chat helpers
+  (`completeKnowledge`, `completeKnowledgeJson`) no longer retry a 404 or a
+  "no provider serves this model" reply — one call instead of eleven, about a
+  minute, per answer; other errors keep their retries.
 - **Migrations bound their lock waits.** Every migration from 0018 on starts
   with `SET LOCAL lock_timeout = '5s'`: an upgrade that meets an open ingest on
   `materials` or a search on `chunks` fails with `55P03` and rolls back instead
@@ -238,6 +257,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The idempotency-key lookup filters by tenant itself.** It relied on
+  row-level security alone, which a superuser or the table owner bypasses: over
+  such a connection a repeated key could return, and date, another tenant's
+  material. `kl_ingest` and `kl_material_by_key` now look the key up in the
+  caller's tenant only.
 - PII scrubber: candidates are validated (Luhn for cards, phone shape) so
   dates, versions, amounts and ids are no longer redacted, and the scan is
   linear (a hostile 100k-character input took seconds).

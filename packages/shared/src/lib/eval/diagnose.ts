@@ -12,7 +12,7 @@
 
 /** The subset of an answer's why-trace this classifier reasons over. */
 export type AnswerSignals = {
-  /** supported | partial | unsupported | conflicted | needs_review */
+  /** supported | partial | unsupported | conflicted | needs_review | unverified */
   status?: string
   /** cache | card_synth | synth — which path produced the answer */
   servedBy?: string

@@ -74,6 +74,10 @@ export type IngestResult = {
   ingestionStatus: IngestionStatus
   /** The background job finishing this ingest, or null when nothing is left. */
   jobId: string | null
+  /** A repeated idempotencyKey with occurredAt: true when this call dated a
+   * material that had no date, false when it already had one (kept as is).
+   * Absent otherwise. Dating re-indexes nothing. */
+  occurredAtFilled?: boolean
 }
 
 /** 1–200 chars from a URL- and log-safe alphabet; the same rule as the MCP schema. */
@@ -241,11 +245,10 @@ const claimIdempotencyKey = async (
   if (earlier === undefined) {
     return null
   }
-  // A repeat may date a material delivered before it could say when (fill only).
-  if (
-    (earlier.occurredAt === null && props.occurredAt !== undefined) ||
-    (earlier.knowledgeType === null && props.knowledgeType !== undefined)
-  ) {
+  // A repeat may date a material delivered before it could say when (fill only;
+  // the key's advisory lock keeps this decision and the update together).
+  const datesIt = earlier.occurredAt === null && props.occurredAt !== undefined
+  if (datesIt || (earlier.knowledgeType === null && props.knowledgeType !== undefined)) {
     await fillDescriptors(props, earlier.id)
   }
   const stats = await getMaterialStats({ tx, id: earlier.id })
@@ -271,6 +274,7 @@ const claimIdempotencyKey = async (
     existed: true,
     ingestionStatus: running !== null ? (running.status as IngestionStatus) : settled,
     jobId: running?.id ?? null,
+    ...(props.occurredAt === undefined ? {} : { occurredAtFilled: datesIt }),
   }
 }
 

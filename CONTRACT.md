@@ -5,7 +5,7 @@ the set of MCP **tool names**, their **input schemas**, and the **scopes** they
 require. It is surfaced to clients as `serverInfo.version` and guarded in CI by a
 snapshot test (`packages/shared/src/lib/knowledge/mcp-contract.test.ts`).
 
-**Current version: `1.12.0`** (see `MCP_CONTRACT_VERSION` in
+**Current version: `1.13.0`** (see `MCP_CONTRACT_VERSION` in
 `packages/shared/src/lib/knowledge/mcp-tools.ts`).
 
 ## Tools
@@ -62,6 +62,11 @@ whether cards are on at all. The result carries `existed` and `cardCount`.
 
 ### Changes
 
+- **1.13.0** — `kl_ingest` results gain `occurredAtFilled` (a repeated
+  `idempotencyKey` with `occurredAt` dates a material stored without a date);
+  `kl_ask_global` answers can carry the status `unverified` (below) and are
+  written in the language of the question. No input changes: a 1.12 call parses
+  to exactly what it sent.
 - **1.12.0** — sources and revisions (below): new tools `kl_upsert_source`,
   `kl_get_ingestion_status`, `kl_read_source`, `kl_set_source_availability`;
   `kl_search` / `kl_ask_global` gain `mode`, `sourceTypes`, `period`; `kl_ingest`
@@ -246,8 +251,12 @@ meeting) and `knowledgeType` (default `canonical`) describe the material:
 `period` and `mode` treat it as they treat a source revision, and its hits and
 citations carry both. A repeated `idempotencyKey` fills either one the material
 does not have yet and never rewrites one, so a corpus delivered before 1.12 can
-be dated by delivering it again. With `source` both are refused: the source and
-its revisions carry them.
+be dated by delivering it again. Such a repeat re-indexes nothing (no passage,
+embedding, card or job is added) and, when it carries `occurredAt`, its result
+reports `occurredAtFilled`: `true` when the date was stored by this call, `false`
+when the material already had one (kept as it was). The key is looked up in the
+caller's tenant only. With `source` both are refused: the source and its
+revisions carry them.
 `async: true` returns at once with `materialId`, `jobId` and
 `ingestionStatus: "queued"`. Without `source`, the result keeps the 1.11 fields —
 `status` is still the **material's** status (`embedded` once its passages are
@@ -306,11 +315,26 @@ The contract above freezes tool **inputs** (names, fields, required, scopes). To
 **outputs** are additive-only and not version-gated: new fields may be added to a
 result envelope at any time, and clients must ignore unknown ones. For example,
 `kl_ask_global` answers carry a `status` to gate on — `supported`, `partial`,
-`unsupported`, `conflicted` or `needs_review` — and the Tier-A faithfulness signals
+`unsupported`, `conflicted`, `needs_review` or `unverified` — and the Tier-A faithfulness signals
 behind it — `groundedness` (0..1 fraction of claim-sentences with a resolving
 citation), `unsupportedClaims`, and `abstained` — alongside `citations`; and `mem_recall` annotates beliefs with
 `contested` + `effectiveConfidence`. These are advisory: an agent may gate on them,
 but their presence never breaks a client that ignores them.
+
+`unverified` (1.13.0): every claim of the answer is cited, but the semantic
+faithfulness judge this deployment configured (Tier B) gave no verdict — the
+call failed, timed out, returned an unreadable reply, or judged no claim. Such
+an answer is never served from or written to the answer cache. A deployment
+without the judge never returns `unverified`; its fully cited answers stay
+`supported`. A deployment whose answer policy requires semantic verification
+keeps marking these answers `needs_review` (or refusing them) as before.
+
+The answer is written in the language of the question: a question in Cyrillic
+script is answered in Russian, or in Ukrainian when it uses a letter only
+Ukrainian has (і, ї, є, ґ); any other question is answered in its own language.
+A cached answer to a Russian or Ukrainian question is served only to a question
+in that language, and a cached answer to any other question is never served to
+a Russian or Ukrainian one.
 
 ## MCP registry
 

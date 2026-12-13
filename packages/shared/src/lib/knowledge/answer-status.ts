@@ -11,6 +11,9 @@
  *   conflicted    — retrieved sources directly disagree on a fact
  *   needs_review  — a cited claim is NOT entailed by its own snippet (the
  *                   "confident but wrong" trap) — a human should look
+ *   unverified    — every claim is cited, but the semantic judge the deployment
+ *                   configured (Tier-B) failed or judged nothing, so entailment
+ *                   is unchecked; never cached (contract 1.13.0)
  *
  * Pure: derived only from the signals already on the Answer, no extra work. The
  * embodiment of the product promise — "No source, no claim. No trace, no trust."
@@ -22,6 +25,7 @@ export const ANSWER_STATUSES = [
   "unsupported",
   "conflicted",
   "needs_review",
+  "unverified",
 ] as const
 export type AnswerStatus = (typeof ANSWER_STATUSES)[number]
 
@@ -44,6 +48,10 @@ export type AnswerStatusSignals = {
   /** Quoted phrases presented as direct quotations but absent verbatim from every
    * cited snippet (deterministic Tier-A quote check) — escalates to needs_review. */
   ungroundedQuotes?: readonly string[]
+  /** The configured Tier-B judge ran and produced no verdict (error, timeout,
+   * unparsable reply, or nothing judged). Turns would-be `supported` into
+   * `unverified`; absent when Tier-B is off — the status is then as before. */
+  semanticVerificationFailed?: boolean
 }
 
 /** Lifecycle states that are NOT current — a citation in one of these is stale. */
@@ -92,7 +100,7 @@ export const deriveAnswerStatus = (signals: AnswerStatusSignals): AnswerStatus =
   const semantic = signals.semanticGroundedness
   const semanticOk = semantic === undefined || semantic >= SEMANTIC_SUPPORT_FLOOR
   if (grounded >= SUPPORTED_GROUNDEDNESS && semanticOk) {
-    return "supported"
+    return signals.semanticVerificationFailed === true ? "unverified" : "supported"
   }
   if (grounded >= PARTIAL_GROUNDEDNESS) {
     return "partial"

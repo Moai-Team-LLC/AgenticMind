@@ -11,6 +11,7 @@ import type { CardHit } from "@agenticmind/shared/database/query/knowledge/cards
 import type { KnowledgeHit } from "@agenticmind/shared/database/query/knowledge/chunks"
 import type { RetrievalScope } from "@agenticmind/shared/database/query/knowledge/retrievable"
 import type { LlmModel } from "@agenticmind/shared/lib/ai/model"
+import type { AnswerLanguage } from "@agenticmind/shared/lib/knowledge/answer-language"
 import type { AnswerPolicy } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import type { HybridWeights } from "@agenticmind/shared/lib/knowledge/blend"
 import type {
@@ -40,10 +41,10 @@ import {
   hashQuestion,
 } from "@agenticmind/shared/lib/knowledge/answer-cache-keys"
 import {
-  evaluatePolicy,
-  policyReviewStatus,
-  POLICY_BLOCK_MESSAGE,
-} from "@agenticmind/shared/lib/knowledge/answer-policy"
+  detectAnswerLanguage,
+  fixedAnswer,
+} from "@agenticmind/shared/lib/knowledge/answer-language"
+import { evaluatePolicy, policyReviewStatus } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import {
   deriveAnswerStatus,
   restsOnlyOnStaleSources,
@@ -71,6 +72,7 @@ import {
   buildEntailmentUser,
   ENTAILMENT_SYSTEM,
   entailmentResponseSchema,
+  judgedClaimCount,
 } from "@agenticmind/shared/lib/knowledge/faithfulness-entailment"
 import { detectOutputLeak, redactPii } from "@agenticmind/shared/lib/knowledge/guard"
 import {
@@ -154,6 +156,41 @@ export type AskProps = {
   /** Redact PII from the answer + citation snippets. Default on (only `false`
    * disables) — leaking PII is a defect, not a feature. */
   piiRedaction?: boolean
+  /** How long the Tier-B judge may take before the answer is `unverified`
+   * (default TIER_B_JUDGE_TIMEOUT_MS). */
+  judgeTimeoutMs?: number
+  /** Overrides for tests: the model edge (embed, synthesis, JSON judges). */
+  embed?: typeof embedKnowledgeText
+  complete?: typeof completeKnowledge
+  completeJson?: typeof completeKnowledgeJson
+}
+
+/** Cap on one Tier-B judge call, retries included. Past it the call is aborted
+ * and the answer is `unverified` instead of waiting on a hung endpoint. */
+export const TIER_B_JUDGE_TIMEOUT_MS = 30_000
+
+/** The model edge of one ask: the real helpers unless a test overrides them. */
+const modelEdge = (props: AskProps) => {
+  return {
+    embed: props.embed ?? embedKnowledgeText,
+    complete: props.complete ?? completeKnowledge,
+    completeJson: props.completeJson ?? completeKnowledgeJson,
+  }
+}
+
+/**
+ * The answer cache, minus a hit stored for a question in another answer language:
+ * its cosine stage matches a question across languages (the embeddings are
+ * multilingual), and that answer is not in this question's language.
+ */
+const lookupAnswerInLanguage = async (
+  input: Parameters<typeof lookupAnswer>[0],
+  language: AnswerLanguage | null,
+) => {
+  const cached = await lookupAnswer(input)
+  return cached.map((hit) =>
+    hit !== null && detectAnswerLanguage(hit.questionText) === language ? hit : null,
+  )
 }
 
 type MatMeta = { title: string; updatedAt: Date | null; lifecycle: string; trustTier: number }
@@ -333,9 +370,12 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   }
 
   let ts = Date.now()
+  // The answer's language comes from the question's script (answer-language.ts).
+  const language = detectAnswerLanguage(question)
   const variants = queryVariants(question)
   const embedQuery = variants.length > 0 ? variants.join(" ") : question
-  const embedded = await embedKnowledgeText(embedQuery)
+  const edge = modelEdge(props)
+  const embedded = await edge.embed(embedQuery)
   if (embedded.isErr()) {
     throw askError(`embed: ${embedded.error.message}`)
   }
@@ -345,7 +385,10 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Tier-1: answer-cache lookup (best-effort early return).
   ts = Date.now()
   if (props.cacheEnabled === true) {
-    const cached = await lookupAnswer({ tx: props.tx, question, queryEmbedding: queryVec })
+    const cached = await lookupAnswerInLanguage(
+      { tx: props.tx, question, queryEmbedding: queryVec },
+      language,
+    )
     if (cached.isOk() && cached.value !== null) {
       mark("cache_hit", ts)
       // Cached answers always carry >=1 citation (the store gate); recompute the
@@ -393,7 +436,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
         weaklyAttributedClaims: cachedWeakAttribution,
         ungroundedQuotes: cachedUngroundedQuotes,
       }
-      return applyAnswerPolicy(cachedAnswer, props.answerPolicy)
+      return applyAnswerPolicy(cachedAnswer, props.answerPolicy, language)
     }
     if (cached.isErr()) {
       console.warn(`ask: cache lookup failed: ${cached.error.message}`)
@@ -491,11 +534,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Adaptive model routing: simple fact-lookups go to the cheap/fast model,
   // Multi-part / comparative / long questions to the flagship. Caller override wins.
   const model = props.chatModel ?? modelForComplexity(classifyComplexity(question))
-  const system = buildSystemPromptWithContext(props.memberContext ?? null)
+  const system = buildSystemPromptWithContext(props.memberContext ?? null, language)
   ts = Date.now()
-  const completion = await completeKnowledge({
+  const completion = await edge.complete({
     system,
-    user: buildPromptWithGraphContext(question, sources, graphContext),
+    user: buildPromptWithGraphContext(question, sources, graphContext, language),
     model,
     purpose: "knowledge ask",
   })
@@ -515,7 +558,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   const leak = detectOutputLeak(answerText, system)
   if (leak.leaked) {
     console.warn(`ask: output leak blocked (${leak.reason})`)
-    answerText = "I couldn't produce a safe answer for that."
+    answerText = fixedAnswer("unsafe", language)
   }
   let citations = leak.leaked ? [] : parseCitations(answerText, sources)
   // Output PII redaction (default on): the answer + citation snippets must never
@@ -530,15 +573,16 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Tier-A faithfulness: structural groundedness + abstention, computed from the
   // already-parsed citations (no extra LLM call, no added latency).
   const faith = scoreFaithfulness(answerText, citations, sources.length)
-  // Tier-B (flag-gated, best-effort): semantic entailment of each cited claim
-  // against its own snippet. Returns {} when off / nothing to check / judge fails,
-  // so it spreads cleanly and never fails the answer.
+  // Tier-B (flag-gated): semantic entailment of each cited claim against its own
+  // snippet. Never fails the answer; a judge that is on but gives no verdict
+  // makes a would-be `supported` answer `unverified` (and so never cached).
   // Decorrelate the verify judges from the generator (doctrine §1a): when a
   // CHAT_JUDGE_MODEL of a different family is configured, the judges run on it instead
   // of the answer model, so a same-family second pass does not co-sign its blind spots.
   const judgeModel = resolveJudgeModel(model, aiSettings.CHAT_JUDGE_MODEL)
   warnIfJudgeCorrelated(props, model, judgeModel, aiSettings.CHAT_JUDGE_MODEL)
-  const tierBFields = await tierBFaithfulness(props, answerText, citations, judgeModel)
+  const tierB = await tierBFaithfulness(props, answerText, citations, judgeModel)
+  const tierBFields = tierB.fields
   // Contested-sources (flag-gated, best-effort): surface facts the retrieved
   // sources disagree on instead of silently trusting the recency-preferred one.
   const contestedFields = await contestedSourcesCheck(props, sources, judgeModel)
@@ -567,6 +611,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
     ungroundedFigures: ungroundedFigs,
     weaklyAttributedClaims: weakAttribution,
     ungroundedQuotes: ungroundedQuotesList,
+    semanticVerificationFailed: tierB.failed,
   })
 
   // Tier-1 cache store — gated on quality. Done AFTER faithfulness/status so a
@@ -624,7 +669,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
     weaklyAttributedClaims: weakAttribution,
     ungroundedQuotes: ungroundedQuotesList,
   }
-  return applyAnswerPolicy(answer, props.answerPolicy)
+  return applyAnswerPolicy(answer, props.answerPolicy, language)
 }
 
 /**
@@ -633,7 +678,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
  * status downgraded to unsupported, abstained set); "review"/"allow" → text is
  * unchanged and the decision is attached for the trace.
  */
-const applyAnswerPolicy = (answer: Answer, policy: AnswerPolicy | undefined): Answer => {
+const applyAnswerPolicy = (
+  answer: Answer,
+  policy: AnswerPolicy | undefined,
+  language: AnswerLanguage | null,
+): Answer => {
   if (policy === undefined) {
     return answer
   }
@@ -645,7 +694,7 @@ const applyAnswerPolicy = (answer: Answer, policy: AnswerPolicy | undefined): An
   if (decision.action === "block") {
     return {
       ...answer,
-      answer: POLICY_BLOCK_MESSAGE,
+      answer: fixedAnswer("policy_block", language),
       citations: [],
       abstained: true,
       status: "unsupported",
@@ -707,7 +756,7 @@ const contestedSourcesCheck = async (
       ...(s.lifecycle !== undefined ? { lifecycle: s.lifecycle } : {}),
     }
   })
-  const res = await completeKnowledgeJson({
+  const res = await modelEdge(props).completeJson({
     system: CONTESTED_SYSTEM,
     user: buildContestedUser(inputs),
     schema: contestedResponseSchema,
@@ -722,21 +771,31 @@ const contestedSourcesCheck = async (
   return contested.length > 0 ? { contested } : {}
 }
 
+type TierBResult = {
+  fields: { semanticGroundedness?: number; contradictedClaims?: string[] }
+  /** The judge was on and had claims to judge, but gave no verdict. */
+  failed: boolean
+}
+
+const TIER_B_SKIPPED: TierBResult = { fields: {}, failed: false }
+
 /**
  * Tier-B entailment judge: pairs each citation-bearing claim with its cited
- * snippet text and asks the chat model, in one batched call, whether each claim
- * is entailed by its own snippet. Best-effort — returns `{}` when the flag is
- * off, there are no cited claims, or the judge call fails, so the answer path
- * never breaks on it and the result spreads straight into the Answer.
+ * snippet text and asks the judge model, in one batched call, whether each claim
+ * is entailed by its own snippet. Never fails the answer. Skipped (no fields, not
+ * failed) when the flag is off or there are no cited claims — the status is then
+ * exactly what Tier-A gives. With the flag on, a call that errors, times out,
+ * returns an unparsable reply or judges no claim is `failed`: nothing was
+ * verified, and the status says so instead of reading as checked.
  */
 const tierBFaithfulness = async (
   props: AskProps,
   answerText: string,
   citations: readonly Citation[],
   model: LlmModel,
-): Promise<{ semanticGroundedness?: number; contradictedClaims?: string[] }> => {
+): Promise<TierBResult> => {
   if (props.faithfulnessTierB !== true) {
-    return {}
+    return TIER_B_SKIPPED
   }
   const snippetByNumber = new Map(citations.map((c) => [c.number, c.snippet]))
   const claims: EntailmentClaim[] = supportedClaims(answerText, citations).map((c) => {
@@ -748,20 +807,25 @@ const tierBFaithfulness = async (
     }
   })
   if (claims.length === 0) {
-    return {}
+    return TIER_B_SKIPPED
   }
-  const res = await completeKnowledgeJson({
+  const res = await modelEdge(props).completeJson({
     system: ENTAILMENT_SYSTEM,
     user: buildEntailmentUser(claims),
     schema: entailmentResponseSchema,
     model,
     purpose: "faithfulness entailment",
+    abortSignal: AbortSignal.timeout(props.judgeTimeoutMs ?? TIER_B_JUDGE_TIMEOUT_MS),
   })
   if (res.isErr()) {
-    console.warn(`ask: tier-b entailment failed: ${res.error.message}`)
-    return {}
+    console.warn(`ask: tier-b entailment failed, answer unverified: ${res.error.message}`)
+    return { fields: {}, failed: true }
   }
-  return aggregateEntailment(claims, res.value.verdicts)
+  if (judgedClaimCount(claims, res.value.verdicts) === 0) {
+    console.warn("ask: tier-b entailment judged no claim, answer unverified")
+    return { fields: {}, failed: true }
+  }
+  return { fields: aggregateEntailment(claims, res.value.verdicts), failed: false }
 }
 
 /** `runAsk` wrapped in an OpenInference CHAIN span (a no-op until an exporter is

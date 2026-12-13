@@ -336,6 +336,9 @@ export const klIngestOutputFields = z.object({
   ingestionStatus: z.enum(INGESTION_STATUSES),
   /** The background job finishing this ingest, or null when nothing is left. */
   jobId: z.uuid().nullable(),
+  /** 1.13.0: a repeated idempotencyKey with occurredAt — true when this call dated
+   * a material that had no date, false when it kept the date it had. */
+  occurredAtFilled: z.boolean().optional(),
 })
 
 /** kl_forget's result when it retracts a source (1.12.0). */
