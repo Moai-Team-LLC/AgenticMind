@@ -116,7 +116,7 @@ call: **no source, no claim — and a receipt for every answer.**
 
 - Your agent must answer **from trusted sources**, and every claim needs a citation.
 - You need a **replayable why-trace** and a single `status` (supported / partial /
-  unsupported / conflicted / needs_review) you can **gate** an agent on.
+  unsupported / conflicted / needs_review / unverified) you can **gate** an agent on.
 - Disagreeing or stale sources must be **surfaced**, not silently resolved.
 - You want **governed** self-improvement — not silent autonomous memory mutation.
 - You need **self-hosting** (Postgres-only) and **MCP-native** access (Claude Code,

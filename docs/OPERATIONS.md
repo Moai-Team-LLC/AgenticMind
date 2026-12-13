@@ -338,7 +338,8 @@ they cut the search space before you look at anything else:
   Look at the cache first (below). `card_synth` → a knowledge card drove it.
   `synth` → fresh retrieval + synthesis.
 - **`status`** = `supported` / `partial` / `unsupported` / `conflicted` /
-  `needs_review` → tells you *how* the engine already judged its own answer. A wrong
+  `needs_review` / `unverified` → tells you *how* the engine already judged its own
+  answer (`unverified`: the configured Tier-B judge gave no verdict). A wrong
   answer that is already `unsupported`/`needs_review` is a **gating** problem (the
   signal fired, nobody acted on it); a wrong answer marked `supported` is a
   **retrieval or source** problem (the signal didn't fire when it should have).

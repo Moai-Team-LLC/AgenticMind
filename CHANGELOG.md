@@ -52,7 +52,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the contested-sources check run together under one limit: 8 s at most, and
   never past the request deadline (20 s after the ask starts, minus 1.5 s kept
   for the response), so a hung judge still answers before a client that allows
-  25 s for `kl_ask_global` gives up.
+  25 s for `kl_ask_global` gives up. The contract now states that only
+  `supported` means checked: a client must show any other status, an unknown one
+  included, as not verified. README, docs/knobs.md and docs/OPERATIONS.md list
+  `unverified`, and a test keeps every status list in step with the code.
   Without `KNOWLEDGE_FAITHFULNESS_TIER_B` nothing changes. A policy that requires
   semantic verification keeps marking these answers `needs_review` as before.
 - **`kl_ingest` reports `occurredAtFilled`.** A repeated `idempotencyKey` with

@@ -319,7 +319,10 @@ result envelope at any time, and clients must ignore unknown ones. For example,
 behind it — `groundedness` (0..1 fraction of claim-sentences with a resolving
 citation), `unsupportedClaims`, and `abstained` — alongside `citations`; and `mem_recall` annotates beliefs with
 `contested` + `effectiveConfidence`. These are advisory: an agent may gate on them,
-but their presence never breaks a client that ignores them.
+but their presence never breaks a client that ignores them. Only `supported`
+means the answer was checked: a client must treat any other `status` — including
+a value it does not know, since new ones arrive in MINOR versions — as not
+verified, never as `supported`.
 
 `unverified` (1.13.0): every claim of the answer is cited, but the semantic
 faithfulness judge this deployment configured (Tier B) gave no verdict — the

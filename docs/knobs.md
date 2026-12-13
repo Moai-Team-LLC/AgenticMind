@@ -51,7 +51,12 @@ Behind a reverse proxy, set its body limit too.
 Every `kl_ask_global` answer carries a single **`status`** an agent can gate on,
 derived from the signals above (free, always present):
 
-`supported` · `partial` · `unsupported` · `conflicted` · `needs_review`
+`supported` · `partial` · `unsupported` · `conflicted` · `needs_review` · `unverified`
+
+`unverified` (contract 1.13.0): every claim is cited, but the Tier-B judge this
+deployment runs (`KNOWLEDGE_FAITHFULNESS_TIER_B`) gave no verdict — failed, timed
+out or judged nothing. Only `supported` means checked: a client shows every other
+status, including one it does not know yet, as not verified.
 
 > Severity precedence: an honest decline → `unsupported`; conflicting sources →
 > `conflicted`; a cited-but-unentailed claim, an answer resting only on stale
@@ -60,7 +65,8 @@ derived from the signals above (free, always present):
 > no salient word with its snippet (`weaklyAttributedClaims`), **or a direct
 > quotation absent verbatim from every snippet** (`ungroundedQuotes`) — those
 > deterministic no-LLM checks → `needs_review`; otherwise the
-> grounded/partial/unsupported gradient.
+> grounded/partial/unsupported gradient, where a fully grounded answer is
+> `supported` — or `unverified` when the configured Tier-B judge gave no verdict.
 
 Example policy (refuse weakly-grounded answers, flag conflicts for a human):
 
