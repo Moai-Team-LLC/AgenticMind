@@ -65,7 +65,9 @@ whether cards are on at all. The result carries `existed` and `cardCount`.
 - **1.13.0** — `kl_ingest` results gain `occurredAtFilled` (a repeated
   `idempotencyKey` with `occurredAt` dates a material stored without a date);
   `kl_ask_global` answers can carry the status `unverified` (below) and are
-  written in the language of the question. No input changes: a 1.12 call parses
+  written in the language of the question; a period named in the words of a
+  `kl_search` query or a `kl_ask_global` question puts the material dated inside
+  it first (answers carry `inferredPeriod`). No input changes: a 1.12 call parses
   to exactly what it sent.
 - **1.12.0** — sources and revisions (below): new tools `kl_upsert_source`,
   `kl_get_ingestion_status`, `kl_read_source`, `kl_set_source_availability`;
@@ -237,6 +239,18 @@ hits and citations gain the source fields
 `sourceId`, `revisionId`, `sourceType`, `isCurrent`, `knowledgeType`,
 `occurredAt`, `sourceUrl`, `segmentRange`, `speaker`, `startMs`, `endMs`,
 `provenance` and `warnings` (null for a material without a source).
+
+A period named in the words of a `kl_search` query or a `kl_ask_global`
+question (1.13.0) — a date or a day range with a month name ("13–15 ноября",
+"10 серпня", "November 13"), an ISO or dotted date, a month after a preposition
+("в ноябре", "у листопаді", "in November"), today, yesterday, this or last week
+or month, in Russian, Ukrainian or English — is a preference, not a filter,
+when the call passes no `period` of its own: the hits and sources dated inside
+it (by the rule above) are retrieved on their own and put first, and the rest
+follow. A date without a year is its latest occurrence not after the call. The
+answer then carries `inferredPeriod` (`from`, `to`, whole UTC days), the prompt
+tells the model which period was asked about, and the answer cache is neither
+read nor written (it cannot tell one day from the next).
 
 ### `kl_ingest` with `source` or `async`
 

@@ -19,6 +19,7 @@ import type {
   ContestedSourceInput,
 } from "@agenticmind/shared/lib/knowledge/contested-sources"
 import type { EntailmentClaim } from "@agenticmind/shared/lib/knowledge/faithfulness-entailment"
+import type { QuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
 import type { RecencyConfig } from "@agenticmind/shared/lib/knowledge/recency"
 import type {
   Answer,
@@ -89,6 +90,7 @@ import {
   CARD_WEIGHT_BOOST,
   RETRIEVAL_MIN_CONFIDENCE,
 } from "@agenticmind/shared/lib/knowledge/ontology"
+import { inferQuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
 import { boost, defaultRecencyConfig } from "@agenticmind/shared/lib/knowledge/recency"
 import { rerankPairs } from "@agenticmind/shared/lib/knowledge/rerank"
 import { annotateOrigins } from "@agenticmind/shared/lib/knowledge/source-refs"
@@ -383,6 +385,127 @@ const resolveGraphContext = async (
   }
 }
 
+/**
+ * The period the question names in its own words ("траты 13–15 ноября", "в
+ * ноябре", "вчера"; question-period.ts), unless the caller set one in the scope.
+ */
+const periodOf = (props: AskProps, question: string, startedAt: number): QuestionPeriod | null =>
+  props.scope?.period?.from !== undefined || props.scope?.period?.to !== undefined
+    ? null
+    : inferQuestionPeriod(question, new Date(startedAt))
+
+/** Hybrid retrieval over passages under `scope`: vector + BM25, fused. */
+const retrievePassages = async (
+  props: AskProps,
+  query: { question: string; variants: string[]; embedding: number[]; pool: number },
+  scope: RetrievalScope | undefined,
+): Promise<KnowledgeHit[]> => {
+  const vectorHits = await searchChunks({
+    tx: props.tx,
+    queryEmbedding: query.embedding,
+    limit: query.pool,
+    scope,
+  })
+  if (vectorHits.isErr()) {
+    throw askError(`search: ${vectorHits.error.message}`)
+  }
+  const bm25 = await searchChunksBm25({
+    tx: props.tx,
+    query: query.question,
+    variants: query.variants,
+    limit: query.pool,
+    scope,
+  })
+  const bm25Hits = bm25.isOk() ? bm25.value : []
+  const fused = blendHybrid(
+    vectorHits.value,
+    bm25Hits,
+    props.hybridWeights ?? defaultHybridWeights(),
+  )
+  return fused.map((f) => {
+    return { ...f.hit, score: f.fusedScore }
+  })
+}
+
+/** Items of both lists once each (by key), the better-scored copy kept. */
+const unionBy = <T extends { score: number }>(a: T[], b: T[], key: (x: T) => string): T[] => {
+  const byKey = new Map<string, T>()
+  for (const x of [...a, ...b]) {
+    const seen = byKey.get(key(x))
+    if (seen === undefined || x.score > seen.score) {
+      byKey.set(key(x), x)
+    }
+  }
+  return [...byKey.values()]
+}
+
+/**
+ * Passages (and, with cards on, cards) retrieved under `period` on their own, so
+ * sources dated inside the period the question names reach the prompt even when
+ * better-ranked sources from other dates would fill it. Empty without a period.
+ */
+const retrieveInPeriod = async (
+  props: AskProps,
+  query: { question: string; variants: string[]; embedding: number[]; pool: number },
+  period: QuestionPeriod | null,
+  matCache: Map<string, MatMeta>,
+): Promise<{ hits: KnowledgeHit[]; cards: Source[] }> => {
+  if (period === null) {
+    return { hits: [], cards: [] }
+  }
+  const scope: RetrievalScope = { ...props.scope, period }
+  const hits = await retrievePassages(props, query, scope)
+  const cards =
+    props.cardsEnabled === true
+      ? await fetchCardSources({ ...props, scope }, query.embedding, query.variants, matCache)
+      : []
+  return { hits, cards }
+}
+
+/**
+ * Narrows the pool to the top-K the synthesiser sees, by cross-encoder relevance
+ * (fused order when the reranker fails). Sources of `preferred` materials — dated
+ * inside the period the question names — come first, in rank order.
+ */
+const rankSources = async (
+  props: AskProps,
+  question: string,
+  pool: Source[],
+  topK: number,
+  preferred: ReadonlySet<string>,
+): Promise<{ sources: Source[]; used: boolean; latencyMs?: number }> => {
+  let ranked = pool
+  let used = false
+  let latencyMs: number | undefined
+  if (pool.length > topK) {
+    const started = Date.now()
+    const pairs = pool.map((s) => {
+      return { body: s.body, item: s }
+    })
+    // With a period, rank them all: the in-period ones are kept from anywhere.
+    const topN = preferred.size > 0 ? pairs.length : (props.rerankTopN ?? topK)
+    const r = await rerankPairs({ query: question, pairs, topN }).match(
+      (out) => {
+        return { items: out.map((p) => p.item), used: true }
+      },
+      () => {
+        return { items: pairs.map((p) => p.item), used: false }
+      },
+    )
+    ranked = r.items
+    used = r.used
+    latencyMs = Date.now() - started
+  }
+  const ordered =
+    preferred.size === 0
+      ? ranked
+      : [
+          ...ranked.filter((s) => preferred.has(s.materialId)),
+          ...ranked.filter((s) => !preferred.has(s.materialId)),
+        ]
+  return { sources: ordered.slice(0, topK), used, latencyMs }
+}
+
 const runAsk = async (props: AskProps): Promise<Answer> => {
   const question = props.question.trim()
   if (question === "") {
@@ -398,6 +521,10 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   let ts = Date.now()
   // The answer's language comes from the question's words (answer-language.ts).
   const language = detectAnswerLanguage(question)
+  // A period named in the question (soft: preferred sources, not a filter). The
+  // cache is skipped then: its cosine match does not tell 13 from 14 November.
+  const period = periodOf(props, question, t0)
+  const cacheOn = props.cacheEnabled === true && period === null
   const variants = queryVariants(question)
   const embedQuery = variants.length > 0 ? variants.join(" ") : question
   const edge = modelEdge(props)
@@ -410,7 +537,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
 
   // Tier-1: answer-cache lookup (best-effort early return).
   ts = Date.now()
-  if (props.cacheEnabled === true) {
+  if (cacheOn) {
     const cached = await lookupAnswerInLanguage({
       tx: props.tx,
       question,
@@ -475,33 +602,14 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   ts = Date.now()
   const retrieveStartMs = ts
   const pool = Math.max(topK, Math.min(topK * 3, 30))
-  const vectorHits = await searchChunks({
-    tx: props.tx,
-    queryEmbedding: queryVec,
-    limit: pool,
-    scope: props.scope,
-  })
-  if (vectorHits.isErr()) {
-    throw askError(`search: ${vectorHits.error.message}`)
-  }
-  const bm25 = await searchChunksBm25({
-    tx: props.tx,
-    query: question,
-    variants,
-    limit: pool,
-    scope: props.scope,
-  })
-  const bm25Hits = bm25.isOk() ? bm25.value : []
-  const fused = blendHybrid(
-    vectorHits.value,
-    bm25Hits,
-    props.hybridWeights ?? defaultHybridWeights(),
-  )
-  const hits = fused.map((f) => {
-    return { ...f.hit, score: f.fusedScore }
-  })
-
+  const query = { question, variants, embedding: queryVec, pool }
   const matCache = new Map<string, MatMeta>()
+  const inPeriod = await retrieveInPeriod(props, query, period, matCache)
+  const hits = unionBy(
+    await retrievePassages(props, query, props.scope),
+    inPeriod.hits,
+    (h) => h.chunkId,
+  )
   let sources = await decorate(
     props.tx,
     hits,
@@ -511,7 +619,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
 
   // Tier-1: prepend knowledge cards ahead of raw chunks.
   if (props.cardsEnabled === true) {
-    const cardSources = await fetchCardSources(props, queryVec, variants, matCache)
+    const cardSources = unionBy(
+      await fetchCardSources(props, queryVec, variants, matCache),
+      inPeriod.cards,
+      (c) => c.chunkId,
+    )
     if (cardSources.length > 0) {
       sources = [...cardSources, ...sources]
     }
@@ -521,24 +633,16 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Reranker: narrow the retrieval pool to the top-K the synthesiser sees,
   // Ordered by cross-encoder relevance. Falls back to fused order on failure.
   ts = Date.now()
-  let rerankUsed = false
-  let rerankLatencyMs: number | undefined
-  if (sources.length > topK) {
-    const pairs = sources.map((s) => {
-      return { body: s.body, item: s }
-    })
-    const r = await rerankPairs({ query: question, pairs, topN: props.rerankTopN ?? topK }).match(
-      (ranked) => {
-        return { items: ranked.map((p) => p.item), used: true }
-      },
-      () => {
-        return { items: pairs.map((p) => p.item), used: false }
-      },
-    )
-    sources = r.items.slice(0, topK)
-    rerankUsed = r.used
-    rerankLatencyMs = Date.now() - ts
-  }
+  const ranked = await rankSources(
+    props,
+    question,
+    sources,
+    topK,
+    new Set([...inPeriod.hits, ...inPeriod.cards].map((x) => x.materialId)),
+  )
+  sources = ranked.sources
+  const rerankUsed = ranked.used
+  const rerankLatencyMs = ranked.latencyMs
   for (const [i, s] of sources.entries()) {
     s.number = i + 1
   }
@@ -565,7 +669,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   ts = Date.now()
   const completion = await edge.complete({
     system,
-    user: buildPromptWithGraphContext(question, sources, graphContext, language),
+    user: buildPromptWithGraphContext(question, sources, graphContext, language, period),
     model,
     purpose: "knowledge ask",
   })
@@ -646,7 +750,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // hallucinated or weakly-grounded answer is never cached and then served back
   // confidently + consistently (cache amplifies whatever it stores). Only a fully
   // `supported` answer (grounded, no conflict/contradiction/staleness) is cached.
-  if (props.cacheEnabled === true && citations.length > 0 && status === "supported") {
+  if (cacheOn && citations.length > 0 && status === "supported") {
     const updatedByMat = new Map<string, Date | null>()
     for (const s of sources) {
       updatedByMat.set(s.materialId, s.updatedAt)
@@ -696,6 +800,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
     ungroundedFigures: ungroundedFigs,
     weaklyAttributedClaims: weakAttribution,
     ungroundedQuotes: ungroundedQuotesList,
+    ...(period === null ? {} : { inferredPeriod: period }),
   }
   return applyAnswerPolicy(answer, props.answerPolicy, language)
 }

@@ -58,6 +58,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `unverified`, and a test keeps every status list in step with the code.
   Without `KNOWLEDGE_FAITHFULNESS_TIER_B` nothing changes. A policy that requires
   semantic verification keeps marking these answers `needs_review` as before.
+- **A period named in the question is read.** `kl_search` and `kl_ask_global`
+  read a date, a day range, a month or today / yesterday / this or last week or
+  month from the words of the query (Russian, Ukrainian, English: "траты 13–15
+  ноября", "калорії 10 серпня", "в ноябре", "вчера", "November 13"). When the
+  call passes no `period`, the material dated inside it (`occurredAt`, else the
+  capture date) is retrieved on its own and put first; the rest follows. Answers
+  carry `inferredPeriod`, and such a question skips the answer cache. Until now
+  the event date mind-sync stores reached the prompt (`{occurred …}`) but never
+  retrieval: Brand OS passes no `period`.
 - **`kl_ingest` reports `occurredAtFilled`.** A repeated `idempotencyKey` with
   `occurredAt` already dated a material stored without a date; the result now
   says whether this call stored the date (`true`) or the material had one and

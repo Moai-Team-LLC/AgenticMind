@@ -9,6 +9,7 @@ import type { AnswerLanguage } from "@agenticmind/shared/lib/knowledge/answer-la
 import type { PolicyDecision } from "@agenticmind/shared/lib/knowledge/answer-policy"
 import type { AnswerStatus } from "@agenticmind/shared/lib/knowledge/answer-status"
 import type { ContestedFact } from "@agenticmind/shared/lib/knowledge/contested-sources"
+import type { QuestionPeriod } from "@agenticmind/shared/lib/knowledge/question-period"
 
 import { answerLanguageInstruction } from "@agenticmind/shared/lib/knowledge/answer-language"
 
@@ -138,6 +139,9 @@ export type Answer = {
   /** Answer-policy decision (allow | review | block) + reasons, when a policy is
    * configured (KNOWLEDGE_ANSWER_POLICY). A blocked answer is replaced by a refusal. */
   policy?: PolicyDecision
+  /** The period the question named in its own words (UTC instants, inclusive),
+   * when the caller passed none: sources dated inside it were put first. */
+  inferredPeriod?: { from: string; to: string }
 }
 
 export const SYSTEM_PROMPT = `You are a knowledge-base assistant. Answer the user's
@@ -240,6 +244,18 @@ const truncate = (s: string, max: number): string => {
 export const ORIGIN_INSTRUCTION =
   "Some sources state their origin in braces after the title (repository, path, commit, environment, date, known limits). For a claim about how a system behaves, say which environment and commit it rests on; if no source names that environment, say the deployment is not confirmed. Respect stated limits (e.g. no timecodes, partial document) instead of guessing past them."
 
+/**
+ * Told to the model when the question names a period (question-period.ts): the
+ * sources dated inside it come first, and each dated source shows its event date
+ * as `{occurred YYYY-MM-DD}` after its title.
+ */
+export const periodInstruction = (period: QuestionPeriod): string => {
+  const from = period.from.slice(0, 10)
+  const to = period.to.slice(0, 10)
+  const when = from === to ? from : `${from} to ${to}`
+  return `The question asks about ${when} (UTC). A source's {occurred …} date is when its event happened: answer from the sources dated in that period, and say so if none is.`
+}
+
 /** Builds the user prompt: optional graph-context prelude + numbered sources +
  * question, and the answer language (when detected) right before "Answer:" so it
  * holds for every path: card or chunk sources, or none at all. */
@@ -248,6 +264,7 @@ export const buildPromptWithGraphContext = (
   sources: Source[],
   graphContext: GraphContextRow[] = [],
   language: AnswerLanguage | null = null,
+  period: QuestionPeriod | null = null,
 ): string => {
   const parts: string[] = []
   if (graphContext.length > 0) {
@@ -275,6 +292,9 @@ export const buildPromptWithGraphContext = (
         "",
       )
     }
+  }
+  if (period !== null) {
+    parts.push(periodInstruction(period), "")
   }
   parts.push(`Question: ${question}`, "")
   if (language !== null) {
