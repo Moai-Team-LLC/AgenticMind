@@ -252,6 +252,78 @@ describe.skipIf(DB_URL === "")("kl_ask_global answers honestly (real Postgres)",
     })
   })
 
+  describe("review of #142: a short Cyrillic question naming a product", () => {
+    const storeEnglish = async (english: string, k: number) => {
+      const citation = {
+        number: 1,
+        materialId,
+        chunkId: randomUUID(),
+        title: "Планёрка",
+        snippet: BODY_RU,
+        score: 1,
+      } as unknown as Citation
+      const stored = await withTenant(db, TENANT, async (tx) =>
+        storeAnswer({
+          tx,
+          entry: {
+            questionHash: hashQuestion(english),
+            questionText: english,
+            questionEmbedding: vec(k),
+            answerText: "They decided to deploy the brain from main [1].",
+            citations: [citation],
+            sourceMaterialIds: [materialId],
+            sourceFingerprint: "test",
+            answerModel: "test",
+          },
+        }),
+      )
+      expect(stored.isOk()).toBe(true)
+    }
+
+    it("is answered in Russian (the prompt says so)", async () => {
+      const model = fakeModel(ANSWER_RU)
+      const answer = await askIn(TENANT, {
+        question: "Что решили по AgenticMind?",
+        embed: embedAs(5),
+        complete: model.complete,
+      })
+      expect(answer.servedBy).toBe("synth")
+      expect(model.prompts[0]?.system).toContain("Answer in Russian.")
+      expect(model.prompts[0]?.user).toContain("Answer in Russian.")
+    })
+
+    it("never gets the answer cached for an English question", async () => {
+      const english = "What was decided about AgenticMind?"
+      await storeEnglish(english, 6)
+
+      // Control: the row is live — the English question itself is served from it.
+      const control = fakeModel("unused")
+      const fromCache = await askIn(TENANT, {
+        question: english,
+        cacheEnabled: true,
+        embed: embedAs(6),
+        complete: control.complete,
+      })
+      expect(fromCache.servedBy).toBe("cache")
+      expect(control.prompts).toHaveLength(0)
+
+      // Same embedding, Cyrillic questions: one detected Russian, one whose
+      // language no word decides. Neither may get the English answer.
+      for (const question of ["Что решили по AgenticMind?", "Дедлайн по AgenticMind?"]) {
+        const model = fakeModel(ANSWER_RU)
+        const answer = await askIn(TENANT, {
+          question,
+          cacheEnabled: true,
+          embed: embedAs(6),
+          complete: model.complete,
+        })
+        expect(answer.servedBy, question).not.toBe("cache")
+        expect(answer.answer, question).toBe(ANSWER_RU)
+        expect(model.prompts, question).toHaveLength(1)
+      }
+    })
+  })
+
   describe("a configured judge that gives no verdict leaves the answer unverified", () => {
     const tierB = async (k: number, question: string, extra: Partial<AskProps>) =>
       askIn(TENANT, {

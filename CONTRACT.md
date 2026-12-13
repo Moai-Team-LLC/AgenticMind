@@ -329,12 +329,18 @@ without the judge never returns `unverified`; its fully cited answers stay
 `supported`. A deployment whose answer policy requires semantic verification
 keeps marking these answers `needs_review` (or refusing them) as before.
 
-The answer is written in the language of the question: a question in Cyrillic
-script is answered in Russian, or in Ukrainian when it uses a letter only
-Ukrainian has (і, ї, є, ґ); any other question is answered in its own language.
-A cached answer to a Russian or Ukrainian question is served only to a question
-in that language, and a cached answer to any other question is never served to
-a Russian or Ukrainian one.
+The answer is written in the language of the question. A question with at
+least one Cyrillic word of two or more letters is a Cyrillic question, however
+many Latin product names or acronyms it carries (unless every Cyrillic word is a
+capitalised name inside a Latin sentence: "What did Алекс decide?"). Outside
+quoted text, a Cyrillic question is answered in Russian when it has a letter only
+Russian has (ы, э, ё, ъ) or a common word only Russian has (что, какой, кто …),
+and in Ukrainian when it has a letter only Ukrainian has (і, ї, є, ґ), an
+apostrophe inside a word, or a common word only Ukrainian has (що, який, хто …);
+without such a sign, and for any other question, the model answers in the
+question's own language. A cached answer is served only to a question of the
+same script and the same detected language: an answer cached for a Latin
+question is never served to a Cyrillic one.
 
 ## MCP registry
 

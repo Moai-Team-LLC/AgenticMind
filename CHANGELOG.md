@@ -231,10 +231,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **`kl_ask_global` answers in the language of the question.** The synthesis
-  prompt no longer says "Answer in clear English": a Cyrillic question gets an
-  explicit "Answer in Russian" (or Ukrainian, when it uses і, ї, є or ґ) on every
-  path — passages, fact cards, no sources — and the fixed refusal texts follow
-  it. A cached answer is not served across Russian, Ukrainian and other languages.
+  prompt no longer says "Answer in clear English". The question's words decide:
+  one Cyrillic word of two or more letters makes it a Cyrillic question however
+  many product names it carries ("Что с Unlock?"); outside quoted text, ы/э/ё/ъ
+  or a Russian-only word (что, какой, кто …) gives an explicit "Answer in
+  Russian", і/ї/є/ґ, an in-word apostrophe or a Ukrainian-only word (що, хто,
+  який …) "Answer in Ukrainian", on every path — passages, fact cards, no sources
+  — and the fixed refusal texts follow it. Without such a sign no language is
+  forced. The answer cache keys on the script and the language together, so an
+  answer cached for a Latin question is never served to a Cyrillic one.
 - **A model the endpoint does not serve fails at once.** The chat helpers
   (`completeKnowledge`, `completeKnowledgeJson`) no longer retry a 404 or a
   "no provider serves this model" reply — one call instead of eleven, about a

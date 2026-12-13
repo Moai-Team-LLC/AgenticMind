@@ -41,6 +41,7 @@ import {
   hashQuestion,
 } from "@agenticmind/shared/lib/knowledge/answer-cache-keys"
 import {
+  answerLanguageKey,
   detectAnswerLanguage,
   fixedAnswer,
 } from "@agenticmind/shared/lib/knowledge/answer-language"
@@ -179,17 +180,17 @@ const modelEdge = (props: AskProps) => {
 }
 
 /**
- * The answer cache, minus a hit stored for a question in another answer language:
- * its cosine stage matches a question across languages (the embeddings are
- * multilingual), and that answer is not in this question's language.
+ * The answer cache, minus a hit stored for a question in another script or answer
+ * language: its cosine stage matches a question across languages (the embeddings
+ * are multilingual), and that answer is not in this question's language. Keyed on
+ * the script too, so a Latin question's answer never reaches a Cyrillic question
+ * whose language stayed undetected (answerLanguageKey).
  */
-const lookupAnswerInLanguage = async (
-  input: Parameters<typeof lookupAnswer>[0],
-  language: AnswerLanguage | null,
-) => {
+const lookupAnswerInLanguage = async (input: Parameters<typeof lookupAnswer>[0]) => {
+  const key = answerLanguageKey(input.question)
   const cached = await lookupAnswer(input)
   return cached.map((hit) =>
-    hit !== null && detectAnswerLanguage(hit.questionText) === language ? hit : null,
+    hit !== null && answerLanguageKey(hit.questionText) === key ? hit : null,
   )
 }
 
@@ -370,7 +371,7 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   }
 
   let ts = Date.now()
-  // The answer's language comes from the question's script (answer-language.ts).
+  // The answer's language comes from the question's words (answer-language.ts).
   const language = detectAnswerLanguage(question)
   const variants = queryVariants(question)
   const embedQuery = variants.length > 0 ? variants.join(" ") : question
@@ -385,10 +386,11 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // Tier-1: answer-cache lookup (best-effort early return).
   ts = Date.now()
   if (props.cacheEnabled === true) {
-    const cached = await lookupAnswerInLanguage(
-      { tx: props.tx, question, queryEmbedding: queryVec },
-      language,
-    )
+    const cached = await lookupAnswerInLanguage({
+      tx: props.tx,
+      question,
+      queryEmbedding: queryVec,
+    })
     if (cached.isOk() && cached.value !== null) {
       mark("cache_hit", ts)
       // Cached answers always carry >=1 citation (the store gate); recompute the
