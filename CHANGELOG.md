@@ -47,8 +47,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **MCP contract 1.13.0: the answer status `unverified`.** An answer whose
   every claim is cited, but whose configured Tier-B faithfulness judge gave no
-  verdict (the call failed, timed out after 30 s, returned an unreadable reply or
-  judged no claim), is `unverified` instead of `supported`, and is never cached.
+  verdict (the call failed, timed out, returned an unreadable reply or judged no
+  claim), is `unverified` instead of `supported`, and is never cached. The judge
+  and the contested-sources check run together under one limit: 8 s at most, and
+  never past the request deadline (20 s after the ask starts, minus 1.5 s kept
+  for the response), so a hung judge still answers before a client that allows
+  25 s for `kl_ask_global` gives up.
   Without `KNOWLEDGE_FAITHFULNESS_TIER_B` nothing changes. A policy that requires
   semantic verification keeps marking these answers `needs_review` as before.
 - **`kl_ingest` reports `occurredAtFilled`.** A repeated `idempotencyKey` with

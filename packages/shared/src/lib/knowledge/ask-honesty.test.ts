@@ -79,7 +79,9 @@ const ANSWER_RU = "Экспорт отчёта занимает десять м�
 describe.skipIf(DB_URL === "")("kl_ask_global answers honestly (real Postgres)", () => {
   const TENANT = randomUUID()
   const CARD_TENANT = randomUUID()
-  const TENANTS = [TENANT, CARD_TENANT]
+  /** Two passages, so the contested-sources check has something to compare. */
+  const JUDGE_TENANT = randomUUID()
+  const TENANTS = [TENANT, CARD_TENANT, JUDGE_TENANT]
   const materials: string[] = []
   let db: Database
   let materialId = ""
@@ -119,6 +121,8 @@ describe.skipIf(DB_URL === "")("kl_ask_global answers honestly (real Postgres)",
   beforeAll(async () => {
     db = createClient(DB_URL)
     materialId = await ingestInto(TENANT, BODY_RU)
+    await ingestInto(JUDGE_TENANT, BODY_RU)
+    await ingestInto(JUDGE_TENANT, "Экспорт отчёта за квартал занимает двадцать минут.")
     const cardMaterial = await ingestInto(CARD_TENANT, "Експорт звіту триває десять хвилин.")
     const carded = await withTenant(db, CARD_TENANT, async (tx) =>
       upsertCards({
@@ -321,6 +325,72 @@ describe.skipIf(DB_URL === "")("kl_ask_global answers honestly (real Postgres)",
         expect(answer.answer, question).toBe(ANSWER_RU)
         expect(model.prompts, question).toHaveLength(1)
       }
+    })
+  })
+
+  describe("review of #142: the judges stop at the request deadline", () => {
+    /** Both JSON judges (entailment, contested sources) hang until aborted. */
+    const hangingJudges = () => {
+      const seen: { purpose: string; signal?: AbortSignal }[] = []
+      const completeJson = ((p: { purpose: string; abortSignal?: AbortSignal }) => {
+        seen.push({ purpose: p.purpose, signal: p.abortSignal })
+        return ResultAsync.fromPromise(
+          new Promise<never>((_resolve, reject) => {
+            p.abortSignal?.addEventListener("abort", () => {
+              reject(new Error(`${p.purpose} aborted`))
+            })
+          }),
+          (e) => aiError(String(e)),
+        )
+      }) as unknown as typeof completeKnowledgeJson
+      return { completeJson, seen }
+    }
+    const judged = async (k: number, question: string, extra: Partial<AskProps>) =>
+      askIn(JUDGE_TENANT, {
+        question,
+        faithfulnessTierB: true,
+        contestedSources: true,
+        embed: embedAs(k),
+        complete: fakeModel(ANSWER_RU).complete,
+        ...extra,
+      })
+
+    it("both judges hang: aborted before the deadline, the answer is unverified", async () => {
+      const judges = hangingJudges()
+      const started = Date.now()
+      const answer = await judged(20, "Сколько идёт экспорт отчёта у нас?", {
+        completeJson: judges.completeJson,
+        deadline: started + 2500,
+      })
+      const elapsed = Date.now() - started
+      expect(elapsed).toBeLessThan(2500)
+      expect(answer.status).toBe("unverified")
+      expect(judges.seen.map((j) => j.purpose).toSorted()).toEqual([
+        "contested sources",
+        "faithfulness entailment",
+      ])
+      expect(judges.seen.every((j) => j.signal?.aborted === true)).toBe(true)
+    })
+
+    it("the contested-sources check shares the judge cap (no deadline given)", async () => {
+      const judges = hangingJudges()
+      const answer = await judged(21, "Сколько занимает экспорт отчёта сейчас?", {
+        completeJson: judges.completeJson,
+        judgeTimeoutMs: 50,
+      })
+      expect(answer.status).toBe("unverified")
+      expect(judges.seen).toHaveLength(2)
+      expect(judges.seen.every((j) => j.signal?.aborted === true)).toBe(true)
+    })
+
+    it("no time left before the deadline: the judges are not started, unverified", async () => {
+      const judges = hangingJudges()
+      const answer = await judged(22, "Сколько длится экспорт отчёта обычно?", {
+        completeJson: judges.completeJson,
+        deadline: Date.now(),
+      })
+      expect(judges.seen).toHaveLength(0)
+      expect(answer.status).toBe("unverified")
     })
   })
 

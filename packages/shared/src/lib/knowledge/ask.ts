@@ -157,18 +157,43 @@ export type AskProps = {
   /** Redact PII from the answer + citation snippets. Default on (only `false`
    * disables) — leaking PII is a defect, not a feature. */
   piiRedaction?: boolean
-  /** How long the Tier-B judge may take before the answer is `unverified`
-   * (default TIER_B_JUDGE_TIMEOUT_MS). */
+  /** Cap on the judge phase (Tier-B entailment and the contested-sources check,
+   * which run together): past it the answer is `unverified` (default
+   * TIER_B_JUDGE_TIMEOUT_MS). The request deadline can shorten it further. */
   judgeTimeoutMs?: number
+  /** When the answer must be back, in epoch ms (default: ASK_BUDGET_MS after the
+   * ask starts). The judges get what is left of it, minus JUDGE_DEADLINE_MARGIN_MS,
+   * so a hung judge yields an `unverified` answer in time rather than a client
+   * timeout. */
+  deadline?: number
   /** Overrides for tests: the model edge (embed, synthesis, JSON judges). */
   embed?: typeof embedKnowledgeText
   complete?: typeof completeKnowledge
   completeJson?: typeof completeKnowledgeJson
 }
 
-/** Cap on one Tier-B judge call, retries included. Past it the call is aborted
- * and the answer is `unverified` instead of waiting on a hung endpoint. */
-export const TIER_B_JUDGE_TIMEOUT_MS = 30_000
+/** Cap on the judge phase, retries included: the Tier-B entailment call and the
+ * contested-sources check share one abort signal. Past it both are aborted and
+ * the answer is `unverified` instead of waiting on a hung endpoint. */
+export const TIER_B_JUDGE_TIMEOUT_MS = 8000
+
+/** Default time from the start of an ask to its deadline. Synthesis takes 3–13 s
+ * in production, so the judges keep most of their cap; a client that allows
+ * 25 s for kl_ask_global (Brand OS) gets the answer — `unverified` at worst —
+ * before it gives up. */
+export const ASK_BUDGET_MS = 20_000
+
+/** Kept free after the judges for the answer policy, the cache write, the
+ * telemetry row and the MCP response. */
+export const JUDGE_DEADLINE_MARGIN_MS = 1500
+
+/** How long the judges may take when they start at `now`: the cap, or what is
+ * left before the deadline minus the margin, whichever is shorter (never < 0). */
+export const judgeBudgetMs = (
+  deadline: number,
+  now: number,
+  cap: number = TIER_B_JUDGE_TIMEOUT_MS,
+): number => Math.max(0, Math.min(cap, deadline - now - JUDGE_DEADLINE_MARGIN_MS))
 
 /** The model edge of one ask: the real helpers unless a test overrides them. */
 const modelEdge = (props: AskProps) => {
@@ -583,11 +608,12 @@ const runAsk = async (props: AskProps): Promise<Answer> => {
   // of the answer model, so a same-family second pass does not co-sign its blind spots.
   const judgeModel = resolveJudgeModel(model, aiSettings.CHAT_JUDGE_MODEL)
   warnIfJudgeCorrelated(props, model, judgeModel, aiSettings.CHAT_JUDGE_MODEL)
-  const tierB = await tierBFaithfulness(props, answerText, citations, judgeModel)
+  const { tierB, contestedFields } = await runJudges(
+    props,
+    { startedAt: t0, answerText, citations, sources, model: judgeModel },
+    mark,
+  )
   const tierBFields = tierB.fields
-  // Contested-sources (flag-gated, best-effort): surface facts the retrieved
-  // sources disagree on instead of silently trusting the recency-preferred one.
-  const contestedFields = await contestedSourcesCheck(props, sources, judgeModel)
   const staleSourcesOnly = restsOnlyOnStaleSources(citations)
   // Deterministic numeric verbatim check (Tier-A): figures asserted but absent
   // from every cited snippet — a fabricated number escalates to needs_review.
@@ -745,8 +771,13 @@ const contestedSourcesCheck = async (
   props: AskProps,
   sources: readonly Source[],
   model: LlmModel,
+  abortSignal: AbortSignal,
 ): Promise<{ contested?: ContestedFact[] }> => {
   if (props.contestedSources !== true || sources.length < 2) {
+    return {}
+  }
+  if (abortSignal.aborted) {
+    console.warn("ask: contested-sources check skipped, no time left before the deadline")
     return {}
   }
   const inputs: ContestedSourceInput[] = sources.map((s) => {
@@ -764,6 +795,7 @@ const contestedSourcesCheck = async (
     schema: contestedResponseSchema,
     model,
     purpose: "contested sources",
+    abortSignal,
   })
   if (res.isErr()) {
     console.warn(`ask: contested-sources check failed: ${res.error.message}`)
@@ -771,6 +803,42 @@ const contestedSourcesCheck = async (
   }
   const contested = toContestedFacts(res.value, inputs)
   return contested.length > 0 ? { contested } : {}
+}
+
+/**
+ * The Tier-B entailment judge and the contested-sources check, run together under
+ * one signal bounded by the request deadline (judgeBudgetMs): a hung judge costs
+ * the cap at most, never the client's whole budget. With no time left the signal
+ * is already aborted, so neither judge is started.
+ */
+const runJudges = async (
+  props: AskProps,
+  answer: {
+    startedAt: number
+    answerText: string
+    citations: readonly Citation[]
+    sources: readonly Source[]
+    model: LlmModel
+  },
+  mark: (phase: string, since: number) => void,
+): Promise<{ tierB: TierBResult; contestedFields: { contested?: ContestedFact[] } }> => {
+  const since = Date.now()
+  const budget = judgeBudgetMs(
+    props.deadline ?? answer.startedAt + ASK_BUDGET_MS,
+    since,
+    props.judgeTimeoutMs ?? TIER_B_JUDGE_TIMEOUT_MS,
+  )
+  const signal = budget > 0 ? AbortSignal.timeout(budget) : AbortSignal.abort()
+  const [tierB, contestedFields] = await Promise.all([
+    tierBFaithfulness(props, answer.answerText, answer.citations, answer.model, signal),
+    // Contested-sources (flag-gated, best-effort): surface facts the retrieved
+    // sources disagree on instead of silently trusting the recency-preferred one.
+    contestedSourcesCheck(props, answer.sources, answer.model, signal),
+  ])
+  if (props.faithfulnessTierB === true || props.contestedSources === true) {
+    mark("judge", since)
+  }
+  return { tierB, contestedFields }
 }
 
 type TierBResult = {
@@ -795,6 +863,7 @@ const tierBFaithfulness = async (
   answerText: string,
   citations: readonly Citation[],
   model: LlmModel,
+  abortSignal: AbortSignal,
 ): Promise<TierBResult> => {
   if (props.faithfulnessTierB !== true) {
     return TIER_B_SKIPPED
@@ -811,13 +880,17 @@ const tierBFaithfulness = async (
   if (claims.length === 0) {
     return TIER_B_SKIPPED
   }
+  if (abortSignal.aborted) {
+    console.warn("ask: tier-b entailment skipped, no time left before the deadline: unverified")
+    return { fields: {}, failed: true }
+  }
   const res = await modelEdge(props).completeJson({
     system: ENTAILMENT_SYSTEM,
     user: buildEntailmentUser(claims),
     schema: entailmentResponseSchema,
     model,
     purpose: "faithfulness entailment",
-    abortSignal: AbortSignal.timeout(props.judgeTimeoutMs ?? TIER_B_JUDGE_TIMEOUT_MS),
+    abortSignal,
   })
   if (res.isErr()) {
     console.warn(`ask: tier-b entailment failed, answer unverified: ${res.error.message}`)

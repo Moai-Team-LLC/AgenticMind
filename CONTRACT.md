@@ -324,7 +324,11 @@ but their presence never breaks a client that ignores them.
 `unverified` (1.13.0): every claim of the answer is cited, but the semantic
 faithfulness judge this deployment configured (Tier B) gave no verdict — the
 call failed, timed out, returned an unreadable reply, or judged no claim. Such
-an answer is never served from or written to the answer cache. A deployment
+an answer is never served from or written to the answer cache. The judge and
+the contested-sources check share one limit: at most 8 s, and never past the
+request deadline (20 s after the ask starts, minus 1.5 s for the response). A
+client should allow `kl_ask_global` at least 25 s; within that a hung judge
+yields an `unverified` answer, not a timeout. A deployment
 without the judge never returns `unverified`; its fully cited answers stay
 `supported`. A deployment whose answer policy requires semantic verification
 keeps marking these answers `needs_review` (or refusing them) as before.
