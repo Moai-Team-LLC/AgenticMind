@@ -31,6 +31,9 @@ export const aiSettings = createEnv({
     // dir you can pre-seed for fully offline / air-gapped installs.
     EMBED_HF_ENDPOINT: z.url().optional(),
     EMBED_CACHE_DIR: z.string().optional(),
+    // Texts per embeddings request / local forward pass (default 16). Lower it on a slow
+    // CPU host so one request stays well under the 300 s fetch header timeout.
+    EMBED_BATCH_SIZE: z.string().optional(),
 
     // ── Chat / synthesis ────────────────────────────────────────────────
     // One OpenAI-compatible endpoint. Defaults to OpenAI; point CHAT_BASE_URL at
@@ -74,6 +77,7 @@ export const aiSettings = createEnv({
     EMBED_SEND_DIMENSIONS: process.env.EMBED_SEND_DIMENSIONS,
     EMBED_HF_ENDPOINT: process.env.EMBED_HF_ENDPOINT,
     EMBED_CACHE_DIR: process.env.EMBED_CACHE_DIR,
+    EMBED_BATCH_SIZE: process.env.EMBED_BATCH_SIZE,
     CHAT_BASE_URL: process.env.CHAT_BASE_URL,
     CHAT_API_KEY: process.env.CHAT_API_KEY,
     CHAT_MODEL_SIMPLE: process.env.CHAT_MODEL_SIMPLE,

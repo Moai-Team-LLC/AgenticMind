@@ -202,6 +202,10 @@ vars — no code changes. See `.env.example` for the canonical, commented set.
 - **`openai`** — any hosted OpenAI-compatible endpoint (OpenAI, Ollama, vLLM,
   OpenRouter, …). Set `EMBED_PROVIDER=openai`, `EMBED_BASE_URL`, `EMBED_MODEL`, and
   `EMBED_API_KEY` as needed.
+- **`EMBED_BATCH_SIZE`** (both providers, default `16`) — texts per embeddings request.
+  A material's chunks go out in slices of this size, so each request stays within Node
+  fetch's 300 s header timeout even on a slow CPU host. Lower it if ingestion logs
+  `embedding_failed` on long materials.
 
 > **Embedding dimension is pinned to 1024.** The schema's vector columns are
 > `vector(1024)` (see the baseline migration `drizzle/0000_common_randall_flagg.sql`).

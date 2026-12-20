@@ -36,9 +36,54 @@ const assertDimensions = (vector: number[], modelId: string): number[] => {
   return vector
 }
 
+/** Texts per `/embeddings` request and per local forward pass. A whole material's chunks
+ * sent as one request outlived Node fetch's 300 s header timeout on a 2-vCPU Ollama host:
+ * every retry re-sent the same oversized request, and the ingestion job failed for good. */
+export const DEFAULT_EMBED_BATCH_SIZE = 16
+const MAX_EMBED_BATCH_SIZE = 2048
+
+/** EMBED_BATCH_SIZE → texts per request. Unset or blank means the default — a blank
+ * `KEY=` line in .env must not switch the setting off or fail the start. */
+export const resolveEmbedBatchSize = (raw: string | undefined): number => {
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_EMBED_BATCH_SIZE
+  }
+  const size = Number(raw.trim())
+  if (!Number.isInteger(size) || size < 1 || size > MAX_EMBED_BATCH_SIZE) {
+    throw new Error(
+      `embeddings: EMBED_BATCH_SIZE must be an integer from 1 to ${MAX_EMBED_BATCH_SIZE}, got '${raw}'`,
+    )
+  }
+  return size
+}
+
+/** Embeds `texts` in consecutive slices of at most `size`, in input order. Each slice must
+ * come back with one vector per input: a short reply would otherwise shift every later
+ * vector onto the wrong chunk. */
+export const embedInSlices = async (
+  texts: string[],
+  size: number,
+  embedSlice: (slice: string[]) => Promise<number[][]>,
+): Promise<number[][]> => {
+  const rows: number[][] = []
+  for (let start = 0; start < texts.length; start += size) {
+    const slice = texts.slice(start, start + size)
+    const part = await embedSlice(slice)
+    if (part.length !== slice.length) {
+      throw new Error(`embeddings: got ${part.length} vectors for ${slice.length} inputs`)
+    }
+    rows.push(...part)
+  }
+  return rows
+}
+
 /** In-process local model (transformers.js). The pipeline is created lazily on
  * first use and cached for the process lifetime. */
-const createLocalProvider = (modelId: string, pooling: "cls" | "mean"): EmbeddingsProvider => {
+const createLocalProvider = (
+  modelId: string,
+  pooling: "cls" | "mean",
+  batchSize: number,
+): EmbeddingsProvider => {
   // Make the first-use model download work behind a blocked Hugging Face CDN
   // (cdn-lfs.huggingface.co / cas-bridge.xethub.hf.co). EMBED_HF_ENDPOINT points
   // downloads at a mirror (e.g. https://hf-mirror.com); EMBED_CACHE_DIR persists
@@ -67,23 +112,26 @@ const createLocalProvider = (modelId: string, pooling: "cls" | "mean"): Embeddin
         return []
       }
       const extractor = await getPipe()
-      const out = await extractor(texts, { pooling, normalize: true })
-      const rows = out.tolist() as number[][]
-      for (const row of rows) {
-        assertDimensions(row, modelId)
-      }
-      return rows
+      return embedInSlices(texts, batchSize, async (slice) => {
+        const out = await extractor(slice, { pooling, normalize: true })
+        const rows = out.tolist() as number[][]
+        for (const row of rows) {
+          assertDimensions(row, modelId)
+        }
+        return rows
+      })
     },
   }
 }
 
 /** Any OpenAI-compatible `/embeddings` endpoint, called with a dependency-free
  * fetch + the repo's standard retry policy. */
-const createOpenAiProvider = (
+export const createOpenAiProvider = (
   modelId: string,
   baseUrl: string,
   apiKey: string | undefined,
   sendDimensions: boolean,
+  batchSize: number,
 ): EmbeddingsProvider => {
   const url = `${baseUrl.replace(/\/+$/u, "")}/embeddings`
   const callOnce = async (input: string | string[]): Promise<number[][]> => {
@@ -122,7 +170,9 @@ const createOpenAiProvider = (
       if (texts.length === 0) {
         return []
       }
-      return pRetry(async () => callOnce(texts), buildRetryOptions(purpose))
+      return embedInSlices(texts, batchSize, async (slice) =>
+        pRetry(async () => callOnce(slice), buildRetryOptions(purpose)),
+      )
     },
   }
 }
@@ -151,6 +201,7 @@ export const embeddingsProvider = (): EmbeddingsProvider => {
     return cached
   }
   const modelId = aiSettings.EMBED_MODEL ?? DEFAULT_EMBED_MODEL
+  const batchSize = resolveEmbedBatchSize(aiSettings.EMBED_BATCH_SIZE)
   if (aiSettings.EMBED_PROVIDER === "openai") {
     if (aiSettings.EMBED_BASE_URL === undefined) {
       throw new Error("EMBED_PROVIDER=openai requires EMBED_BASE_URL")
@@ -160,9 +211,14 @@ export const embeddingsProvider = (): EmbeddingsProvider => {
       aiSettings.EMBED_BASE_URL,
       aiSettings.EMBED_API_KEY,
       aiSettings.EMBED_SEND_DIMENSIONS === "true",
+      batchSize,
     )
   } else {
-    cached = createLocalProvider(modelId, aiSettings.EMBED_POOLING ?? DEFAULT_EMBED_POOLING)
+    cached = createLocalProvider(
+      modelId,
+      aiSettings.EMBED_POOLING ?? DEFAULT_EMBED_POOLING,
+      batchSize,
+    )
   }
   return cached
 }
