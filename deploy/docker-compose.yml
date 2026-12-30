@@ -35,6 +35,7 @@ x-am-env: &am-env
   CHAT_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in deploy/.env}
   CHAT_MODEL_SIMPLE: ${AGENTICMIND_CHAT_MODEL_SIMPLE:-gpt-4o-mini}
   CHAT_MODEL_COMPLEX: ${AGENTICMIND_CHAT_MODEL_COMPLEX:-gpt-4o}
+  KNOWLEDGE_CHAT_MODEL: ${AGENTICMIND_KNOWLEDGE_CHAT_MODEL:-gpt-4o}
   # Embeddings run locally (zero-key); the image bundles the runtime.
   # Optional S3-compatible blob storage for raw ingested bytes. OFF unless
   # S3_BUCKET is set; any provider (AWS / R2 / MinIO / B2 / DO). See deploy/.env.example.

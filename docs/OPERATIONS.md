@@ -220,7 +220,10 @@ extraction. Set `CHAT_API_KEY` and (optionally) `CHAT_BASE_URL`:
 
 - **OpenAI** (default) — set `CHAT_API_KEY`; `CHAT_BASE_URL` defaults to
   `https://api.openai.com/v1`, with model tiers `CHAT_MODEL_SIMPLE` (cheap/fast)
-  and `CHAT_MODEL_COMPLEX` (flagship).
+  and `CHAT_MODEL_COMPLEX` (flagship). Ingest — fact-card extraction, the
+  acceptance gate, and any knowledge completion that names no model — uses
+  `KNOWLEDGE_CHAT_MODEL` (default `gpt-4o`), set apart because it runs on every
+  ingested material.
 - **[AgenticGateway](https://github.com/Moai-Team-LLC/AgenticGateway)** — the
   family's model & cost plane, and the paved road when composing the
   AgenticProduct stack: point `CHAT_BASE_URL` at the gateway (e.g.
