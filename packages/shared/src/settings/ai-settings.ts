@@ -44,6 +44,10 @@ export const aiSettings = createEnv({
     // Tiered routing: cheap/fast model for simple lookups, flagship for complex.
     CHAT_MODEL_SIMPLE: z.string().min(1).default("gpt-4o-mini"),
     CHAT_MODEL_COMPLEX: z.string().min(1).default("gpt-4o"),
+    // Model for the ingest pipeline: fact-card extraction, the acceptance gate, and the
+    // default for graph extraction and other knowledge completions that name no model.
+    // Separate from the answer tiers above: it runs on every ingested material.
+    KNOWLEDGE_CHAT_MODEL: z.string().min(1).default("gpt-4o"),
     // Verify-judge model (doctrine §1a decorrelation). Point at a DIFFERENT family than
     // the generator (e.g. a Gemini/Claude id via the Gateway) so a same-family judge
     // does not co-sign the generator's blind spots. Unset → judge falls back to the
@@ -82,8 +86,10 @@ export const aiSettings = createEnv({
     CHAT_API_KEY: process.env.CHAT_API_KEY,
     CHAT_MODEL_SIMPLE: process.env.CHAT_MODEL_SIMPLE,
     CHAT_MODEL_COMPLEX: process.env.CHAT_MODEL_COMPLEX,
+    KNOWLEDGE_CHAT_MODEL: process.env.KNOWLEDGE_CHAT_MODEL,
     CHAT_JUDGE_MODEL: process.env.CHAT_JUDGE_MODEL,
     CHAT_MAX_OUTPUT_TOKENS: process.env.CHAT_MAX_OUTPUT_TOKENS,
+    CHAT_STRUCTURED_OUTPUTS: process.env.CHAT_STRUCTURED_OUTPUTS,
     RERANK_ENABLED: process.env.RERANK_ENABLED,
     RERANK_BASE_URL: process.env.RERANK_BASE_URL,
     RERANK_API_KEY: process.env.RERANK_API_KEY,

@@ -35,8 +35,12 @@ export const KNOWLEDGE_EMBEDDING_DIMENSIONS = EMBEDDING_DIMENSIONS
 /** Identifier of the configured embedding model — recorded on persisted rows
  * (`embedding_model`) so re-embeds and model swaps are auditable. */
 export const KNOWLEDGE_EMBEDDING_MODEL = configuredEmbeddingModelId()
-/** Default chat model for synthesis / extraction (OpenAI; override per provider). */
-export const KNOWLEDGE_CHAT_MODEL: LlmModel = "gpt-4o"
+/** Fallback when the env default is skipped (SKIP_VALIDATION), like the tier defaults. */
+const DEFAULT_KNOWLEDGE_CHAT_MODEL = "gpt-4o"
+/** Default chat model for synthesis / extraction — fact cards, the acceptance gate, and any
+ * knowledge completion that names no model. Set per deployment with KNOWLEDGE_CHAT_MODEL. */
+export const KNOWLEDGE_CHAT_MODEL: LlmModel =
+  aiSettings.KNOWLEDGE_CHAT_MODEL ?? DEFAULT_KNOWLEDGE_CHAT_MODEL
 
 export type KnowledgeAiError = {
   readonly type: "ai_error"
